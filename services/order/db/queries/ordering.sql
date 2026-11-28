@@ -40,3 +40,9 @@ FROM orders WHERE id = @id;
 -- name: GetOrderItems :many
 SELECT menu_item_id, name, unit_price_minor, quantity
 FROM order_items WHERE order_id = @order_id ORDER BY line_no;
+
+-- name: SetLocalStatementTimeout :exec
+-- Changes statement_timeout for the rest of the current transaction only
+-- (is_local = true). Used around the idempotency key insert, which may wait
+-- for a concurrent duplicate's transaction.
+SELECT set_config('statement_timeout', @ms::text, true);

@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+// Events Order publishes on the Kafka topic orders.events, each wrapped in a
+// deliverit.events.v1.Envelope. Same compatibility rules as order.proto.
+package deliverit.order.v1;
+
+option go_package = "github.com/Yulian302/deliverit/gen/deliverit/order/v1;orderv1";
+
+import "deliverit/order/v1/order.proto";
+
+// OrderPlaced: envelope type "order.placed", aggregate version 1. The order
+// as it was created (status PENDING_PAYMENT).
+message OrderPlaced {
+  Order order = 1;
+}

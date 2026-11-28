@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type IdempotencyKey struct {
@@ -48,6 +49,18 @@ type OrderItem struct {
 	Name           string
 	UnitPriceMinor int64
 	Quantity       int32
+}
+
+type Outbox struct {
+	ID        int64
+	EventID   uuid.UUID
+	Topic     string
+	Key       string
+	EventType string
+	Payload   []byte
+	Headers   []byte
+	CreatedAt time.Time
+	SentAt    pgtype.Timestamptz
 }
 
 type Restaurant struct {

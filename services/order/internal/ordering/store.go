@@ -11,9 +11,51 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
+	eventsv1 "github.com/Yulian302/deliverit/gen/deliverit/events/v1"
+	orderv1 "github.com/Yulian302/deliverit/gen/deliverit/order/v1"
 	"github.com/Yulian302/deliverit/services/order/internal/ordering/dbgen"
+	"github.com/Yulian302/deliverit/services/order/internal/outbox"
 )
+
+// Statement timeouts (milliseconds) inside PlaceOrder's transaction.
+const (
+	keyWaitTimeout = "4000" // the idempotency key insert, which may wait for a duplicate
+	normalTimeout  = "1000" // everything else: same as platform/pg's pool default
+)
+
+// Topic and event type of the event PlaceOrder writes.
+const (
+	TopicOrderEvents     = "orders.events"
+	EventTypeOrderPlaced = "order.placed"
+)
+
+// writeOrderPlaced writes the order.placed event (aggregate version 1) to
+// the outbox through tx.
+func writeOrderPlaced(ctx context.Context, tx pgx.Tx, o Order) error {
+	payload, err := proto.Marshal(&orderv1.OrderPlaced{Order: orderToProto(o)})
+	if err != nil {
+		return fmt.Errorf("ordering store: encode order.placed: %w", err)
+	}
+	eventID, err := uuid.NewV7()
+	if err != nil {
+		return err
+	}
+	env, err := proto.Marshal(&eventsv1.Envelope{
+		Id:               eventID.String(),
+		Type:             EventTypeOrderPlaced,
+		OccurredAt:       timestamppb.New(o.CreatedAt),
+		AggregateId:      o.ID.String(),
+		AggregateVersion: int64(o.Version),
+		Payload:          payload,
+	})
+	if err != nil {
+		return fmt.Errorf("ordering store: encode envelope: %w", err)
+	}
+	return outbox.Write(ctx, tx, eventID, TopicOrderEvents, o.ID.String(), EventTypeOrderPlaced, env)
+}
 
 // PostgresStore implements Store on Postgres through sqlc-generated queries.
 type PostgresStore struct {
@@ -48,11 +90,21 @@ func (s *PostgresStore) PlaceOrder(ctx context.Context, p Placement) (o Order, r
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }() // always rollback. For a successful commit - it's harmless
 	q := s.q.WithTx(tx)
 
+	// The key insert may wait for a concurrent duplicate's whole transaction
+	// (see step 1), and that wait counts toward statement_timeout. Allow it
+	// keyWaitTimeout, inside the Gateway's 5s request budget, then go back to
+	// the normal 1s for everything else in this transaction.
+	if err := q.SetLocalStatementTimeout(ctx, keyWaitTimeout); err != nil {
+		return Order{}, false, fmt.Errorf("ordering store: set key timeout: %w", err)
+	}
 	inserted, err := q.InsertIdempotencyKey(ctx, dbgen.InsertIdempotencyKeyParams{
 		Scope: p.Scope, Key: p.Key, RequestHash: p.RequestHash,
 	})
 	if err != nil {
 		return Order{}, false, fmt.Errorf("ordering store: insert key: %w", err)
+	}
+	if err := q.SetLocalStatementTimeout(ctx, normalTimeout); err != nil {
+		return Order{}, false, fmt.Errorf("ordering store: reset timeout: %w", err)
 	}
 	if inserted == 0 {
 		o, err = replay(ctx, q, p)
@@ -64,6 +116,10 @@ func (s *PostgresStore) PlaceOrder(ctx context.Context, p Placement) (o Order, r
 
 	o, err = s.create(ctx, q, p)
 	if err != nil {
+		return Order{}, false, err
+	}
+	// After the order rows (the outbox ordering rule): announce it.
+	if err := writeOrderPlaced(ctx, tx, o); err != nil {
 		return Order{}, false, err
 	}
 	snapshot, err := json.Marshal(o)

@@ -28,6 +28,9 @@ func setEnv(t *testing.T, addr, dsn string) {
 	t.Setenv("HTTP_ADDR", addr)
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	t.Setenv("DATABASE_URL", dsn)
+	// Nothing listens there: the relay just keeps retrying, which is what it
+	// does in production while Kafka is down.
+	t.Setenv("KAFKA_BROKERS", "127.0.0.1:1")
 }
 
 // startOrder runs Order's serve mode in-process until the test ends or stop is
@@ -145,5 +148,27 @@ func TestOrder_HealthcheckModeReflectsReadiness(t *testing.T) {
 	err := start(context.Background(), []string{"healthcheck"}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "status 503") {
 		t.Fatalf("healthcheck while /readyz is 503 = %v, want the probe's status 503 error", err)
+	}
+}
+
+func TestOrder_MissingKafkaBrokersFails(t *testing.T) {
+	setEnv(t, freeAddr(t), "postgres://u:p@127.0.0.1:1/db")
+	t.Setenv("KAFKA_BROKERS", "")
+	for _, mode := range [][]string{nil, {"kafka-init"}} {
+		err := start(context.Background(), mode, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "KAFKA_BROKERS") {
+			t.Errorf("mode %v: err = %v; want an error naming KAFKA_BROKERS", mode, err)
+		}
+	}
+}
+
+// migrate needs no Kafka: the order-migrate job runs without KAFKA_BROKERS.
+func TestOrder_MigrateDoesNotNeedKafka(t *testing.T) {
+	setEnv(t, freeAddr(t), "postgres://u:p@127.0.0.1:1/db")
+	t.Setenv("KAFKA_BROKERS", "")
+	t.Setenv("MIGRATE_WAIT", "100ms")
+	err := start(context.Background(), []string{"migrate"}, io.Discard)
+	if err != nil && strings.Contains(err.Error(), "KAFKA_BROKERS") {
+		t.Fatalf("migrate asked for Kafka: %v", err)
 	}
 }

@@ -7,8 +7,8 @@
 #   3. bad input is a 400 problem+json, not a 500;
 #   4. demo login gives a token the Gateway accepts, and no token is a 401;
 #   5. a customer reads a menu and places an order; 10 racing duplicates with
-#      one Idempotency-Key make ONE order; key reuse is a 422; another
-#      customer can't see the order;
+#      one Idempotency-Key make ONE order and ONE order.placed event in Kafka;
+#      key reuse is a 422; another customer can't see the order;
 #   6. the search request is ONE trace in Tempo: gateway → order → postgres;
 #   7. its log lines from both services are in Loki, linked by trace ID.
 #
@@ -95,8 +95,8 @@ order_body() { # $1 = quantity
   printf '{"restaurantId":"%s","items":[{"menuItemId":"%s","quantity":%s}],"delivery":{"lat":50.4501,"lng":30.5234,"address":"Khreshchatyk 22"}}' \
     "$restaurant" "$chicken" "$1"
 }
-place() { # $1 = key, $2 = quantity, $3 = output file; prints the status
-  curl -sS -o "$3" -w '%{http_code}' -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+place() { # $1 = key, $2 = quantity, $3 = output file (headers in $3.headers); prints the status
+  curl -sS -o "$3" -D "$3.headers" -w '%{http_code}' -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
     -H "Idempotency-Key: $1" -d "$(order_body "$2")" "$GATEWAY/v1/orders"
 }
 key="smoke-$(date +%s%N)"
@@ -110,6 +110,14 @@ ids=$(jq -r .id "$tmp"/race-*.json | sort -u)
 order_id=$ids
 [[ $(jq -r .status "$tmp/race-1.json") == PENDING_PAYMENT ]] || fail "order status $(jq -r .status "$tmp/race-1.json"), want PENDING_PAYMENT"
 pass "10 racing POSTs with one Idempotency-Key → all 202, one order ($order_id)"
+# The one response that created the order (not a replay) carries the trace
+# that should continue into Kafka (checked in step 6).
+for i in $(seq 1 10); do
+  if ! grep -qi '^idempotent-replayed:' "$tmp/race-$i.json.headers"; then
+    place_trace=$(awk -F': ' 'tolower($1) == "x-trace-id" { sub(/\r$/, "", $2); print $2 }' "$tmp/race-$i.json.headers")
+  fi
+done
+[[ ${place_trace:-} =~ ^[0-9a-f]{32}$ ]] || fail "no non-replayed response with an X-Trace-Id among the 10"
 
 status=$(place "$key" 3 "$tmp/reuse.json")
 [[ $status == 422 && $(jq -r .code "$tmp/reuse.json") == idempotency_key_reused ]] || fail "key reuse: status $status, want 422 idempotency_key_reused"
@@ -121,6 +129,21 @@ other=$(curl -sS -H 'Content-Type: application/json' -d '{"userId":"0193a1b1-000
 status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $other" "$GATEWAY/v1/orders/$order_id")
 [[ $status == 404 ]] || fail "another customer's order: status $status, want 404"
 pass "GET the order: 200 for its customer, 404 for another"
+
+# The outbox relay publishes order.placed to Kafka (key = order ID), once.
+# Read the topic from inside the broker container; the relay may need a moment.
+kafka_events() {
+  docker compose -f "$(dirname "$0")/../deploy/compose/docker-compose.yml" exec -T kafka \
+    /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic orders.events \
+    --from-beginning --timeout-ms 5000 \
+    --property print.key=true --property print.headers=true --property print.value=false 2>/dev/null \
+    | grep -F "$order_id" > "$tmp/events" || true
+  [[ -s "$tmp/events" ]]
+}
+retry 20 kafka_events || fail "no orders.events record with key $order_id within 20s"
+[[ $(wc -l < "$tmp/events") == 1 ]] || fail "$(wc -l < "$tmp/events") records for order $order_id; want exactly 1"
+grep -q 'event-type:order.placed' "$tmp/events" || fail "record headers lack event-type:order.placed: $(cat "$tmp/events")"
+pass "orders.events has exactly one order.placed record, key $order_id"
 
 # ── 6 ──────────────────────────────────────────────────────────────────────
 step "6. One trace in Tempo: gateway → order → postgres"
@@ -150,6 +173,22 @@ pass "gateway  SERVER  GET /v1/restaurants"
 pass "gateway  CLIENT  OrderService/ListRestaurants"
 pass "order    SERVER  OrderService/ListRestaurants"
 pass "order    CLIENT  SELECT (postgres)"
+
+# The place-order request's trace continues through the outbox into Kafka.
+search_trace=$trace_id
+trace_id=$place_trace
+place_trace_complete() {
+  spans_of_trace &&
+    has_span "gateway|SPAN_KIND_SERVER|POST /v1/orders" &&
+    has_span "order|SPAN_KIND_SERVER|deliverit.order.v1.OrderService/PlaceOrder" &&
+    has_span "order|SPAN_KIND_PRODUCER|orders.events publish"
+}
+if ! retry 30 place_trace_complete; then
+  echo "    spans found:" >&2; sed 's/^/      /' "$tmp/spans" >&2 2>/dev/null || true
+  fail "place-order trace $trace_id has no Kafka publish span after 30s"
+fi
+trace_id=$search_trace
+pass "order    PRODUCER orders.events publish (same trace as POST /v1/orders)"
 
 # ── 7 ──────────────────────────────────────────────────────────────────────
 step "7. Logs in Loki, linked to the trace"

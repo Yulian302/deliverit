@@ -258,3 +258,15 @@ func (q *Queries) SetIdempotencyResponse(ctx context.Context, arg SetIdempotency
 	_, err := q.db.Exec(ctx, setIdempotencyResponse, arg.Response, arg.Scope, arg.Key)
 	return err
 }
+
+const setLocalStatementTimeout = `-- name: SetLocalStatementTimeout :exec
+SELECT set_config('statement_timeout', $1::text, true)
+`
+
+// Changes statement_timeout for the rest of the current transaction only
+// (is_local = true). Used around the idempotency key insert, which may wait
+// for a concurrent duplicate's transaction.
+func (q *Queries) SetLocalStatementTimeout(ctx context.Context, ms string) error {
+	_, err := q.db.Exec(ctx, setLocalStatementTimeout, ms)
+	return err
+}
