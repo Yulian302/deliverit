@@ -31,11 +31,23 @@ linters:
           deny:
             - pkg: github.com/Yulian302/deliverit/services/order
               desc: services must not import each other; use the RPC contract in gen/
+            - pkg: github.com/Yulian302/deliverit/services/payment
+              desc: services must not import each other; use the RPC contract in gen/
         order-boundary:
           files:
             - "**/services/order/**"
           deny:
             - pkg: github.com/Yulian302/deliverit/services/gateway
+              desc: services must not import each other; use the RPC contract in gen/
+            - pkg: github.com/Yulian302/deliverit/services/payment
+              desc: services must not import each other; use the RPC contract in gen/
+        payment-boundary:
+          files:
+            - "**/services/payment/**"
+          deny:
+            - pkg: github.com/Yulian302/deliverit/services/gateway
+              desc: services must not import each other; use the RPC contract in gen/
+            - pkg: github.com/Yulian302/deliverit/services/order
               desc: services must not import each other; use the RPC contract in gen/
         # Inside a service: business rules and domain types know nothing about
         # transport or storage (handler → service → store). Only rpc.go may

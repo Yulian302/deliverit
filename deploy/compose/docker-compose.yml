@@ -6,6 +6,7 @@
 #
 # Host ports:
 #   8080 gateway (public API)   8081 order (Connect, for debugging)
+#   8082 payment (Connect, for debugging)
 #   3000 Grafana                4317/4318 OTLP (run services locally against it)
 #   5433 Postgres               6379 Redis    9094 Kafka    8090 Kafka UI
 #
@@ -161,6 +162,41 @@ services:
       # Topics must exist before the relay publishes. Kafka going down later
       # is fine: orders are still accepted and events wait in the outbox.
       order-kafka-init: { condition: service_completed_successfully }
+      otel-lgtm: { condition: service_started }
+
+  payment-migrate:
+    # One-shot: applies Payment's migrations, then exits.
+    build: { context: ../.., args: { SERVICE: payment } }
+    image: deliverit/payment:dev
+    command: ["migrate"]
+    environment:
+      <<: *go-env
+      SERVICE_NAME: payment-migrate
+      DATABASE_URL: postgres://payment_svc:payment_svc@postgres:5432/payment_db?sslmode=disable
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  payment:
+    <<: *go-service
+    # Same image as payment-migrate; the second build is a cache hit.
+    build: { context: ../.., args: { SERVICE: payment } }
+    image: deliverit/payment:dev
+    environment:
+      <<: *go-env
+      SERVICE_NAME: payment
+      HTTP_ADDR: :8082
+      DATABASE_URL: postgres://payment_svc:payment_svc@postgres:5432/payment_db?sslmode=disable
+      # Chaos for the resilience demos (SPEC §14), all off by default.
+      # Change one and `docker compose up -d payment` to apply it.
+      PSP_LATENCY: 0s          # added to every call...
+      PSP_LATENCY_JITTER: 0s   # ...plus up to this much more
+      PSP_FAIL_RATE: 0         # fraction of Authorize calls answered UNAVAILABLE
+      PSP_DECLINE_RATE: 0      # fraction of new authorizations declined
+      PSP_TIMEOUT_RATE: 0      # fraction that authorize, then never answer
+    ports: ["8082:8082"]
+    depends_on:
+      payment-migrate: { condition: service_completed_successfully }
       otel-lgtm: { condition: service_started }
 
   gateway:

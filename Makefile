@@ -5,6 +5,7 @@ GOLANGCI_LINT_VERSION := v2.15.0
 # Per-service local config (git-ignored copies of the committed .env.example).
 GATEWAY_ENV := services/gateway/.env
 ORDER_ENV   := services/order/.env
+PAYMENT_ENV := services/payment/.env
 
 # Throwaway local Postgres for running Order outside compose (`make db-up`).
 # Its credentials match DATABASE_URL in services/order/.env.example.
@@ -27,7 +28,7 @@ SQLC = docker run --rm -u $(shell id -u):$(shell id -g) -v $(CURDIR):/src -w /sr
 # The full stack in Docker (deploy/compose/docker-compose.yml).
 COMPOSE := docker compose -f deploy/compose/docker-compose.yml
 
-.PHONY: test test-int lint gen gen-check run-gateway run-order migrate migration db-up db-down \
+.PHONY: test test-int lint gen gen-check run-gateway run-order run-payment migrate migration db-up db-down \
 	up down clean logs ps smoke
 
 ## up: build images and start the whole stack; returns once everything is healthy
@@ -61,6 +62,8 @@ gen:
 	$(TOOL) buf generate
 	$(call SQLC,services/order) vet
 	$(call SQLC,services/order) generate
+	$(call SQLC,services/payment) vet
+	$(call SQLC,services/payment) generate
 
 ## gen-check: fail if regenerating changes or adds any file (run on a clean tree; CI runs it)
 gen-check: gen
@@ -91,6 +94,10 @@ run-gateway: $(GATEWAY_ENV)
 run-order: $(ORDER_ENV)
 	$(call load-env,$(ORDER_ENV)) && go run ./services/order
 
+## run-payment: run Payment locally with services/payment/.env (migrates first)
+run-payment: $(PAYMENT_ENV)
+	$(call load-env,$(PAYMENT_ENV)) && go run ./services/payment migrate && go run ./services/payment
+
 ## migrate: apply Order's migrations using services/order/.env
 migrate: $(ORDER_ENV)
 	$(call load-env,$(ORDER_ENV)) && go run ./services/order migrate
@@ -111,6 +118,6 @@ db-down:
 	docker stop $(DB_CONTAINER)
 
 # A missing .env is created from its example, with a note, on first use.
-$(GATEWAY_ENV) $(ORDER_ENV):
+$(GATEWAY_ENV) $(ORDER_ENV) $(PAYMENT_ENV):
 	cp $@.example $@
 	@echo "created $@ from $@.example; edit it if you need different values"

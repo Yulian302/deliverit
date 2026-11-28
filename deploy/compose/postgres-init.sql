@@ -13,6 +13,10 @@ CREATE ROLE order_svc LOGIN PASSWORD 'order_svc';
 CREATE DATABASE order_db OWNER order_svc;
 REVOKE ALL ON DATABASE order_db FROM PUBLIC;
 
+CREATE ROLE payment_svc LOGIN PASSWORD 'payment_svc';
+CREATE DATABASE payment_db OWNER payment_svc;
+REVOKE ALL ON DATABASE payment_db FROM PUBLIC;
+
 -- Used from later slices (Dispatch, Location); created now so the layout is
 -- visible from day one.
 CREATE ROLE dispatch_svc LOGIN PASSWORD 'dispatch_svc';

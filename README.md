@@ -23,6 +23,8 @@ make down    # stop the stack (Postgres data is kept)
 make clean   # stop the stack and delete its data (fresh database next `make up`)
 ```
 
+> **Upgrading an existing stack:** each service's database and role are created by [postgres-init.sql](deploy/compose/postgres-init.sql), which Postgres runs only when its volume is new. When a service is added (Payment, for example), run `make clean` once before `make up`.
+
 `make smoke` checks that a search returns the 10 seeded restaurants nearest first, that bad input gets a `400 application/problem+json` response, and that the request shows up in Tempo as one trace (gateway → order → postgres) with its logs in Loki. It finishes by printing the trace ID so you can open it in Grafana.
 
 Try the API yourself:
@@ -48,6 +50,7 @@ curl -s -H "Authorization: Bearer $token" http://localhost:8080/v1/auth/me | jq
 |---|---|
 | Gateway (public API) | http://localhost:8080 |
 | Order (Connect, for debugging) | http://localhost:8081 |
+| Payment (Connect, for debugging) | http://localhost:8082 |
 | Grafana (traces, logs, metrics) | http://localhost:3000 |
 | Kafka UI | http://localhost:8090 |
 | OTLP gRPC / HTTP (for services run locally) | localhost:4317 / localhost:4318 |
