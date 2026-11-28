@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+// Common wrapper for every event on Kafka (SPEC §6). The record key is the
+// aggregate ID and the event type also travels in the `event-type` header,
+// so consumers can route or skip without decoding the payload.
+//
+// Compatibility rules (checked by `buf breaking`): never reuse or renumber a
+// field, never change a field's type; add new fields with new numbers.
+package deliverit.events.v1;
+
+option go_package = "github.com/Yulian302/deliverit/gen/deliverit/events/v1;eventsv1";
+
+import "google/protobuf/timestamp.proto";
+
+message Envelope {
+  // UUIDv7, unique per event. Consumers deduplicate on it (at-least-once
+  // delivery means the same event can arrive more than once).
+  string id = 1;
+  // What happened, e.g. "order.placed". Decides how to decode payload.
+  string type = 2;
+  google.protobuf.Timestamp occurred_at = 3;
+  // The entity the event is about (order ID, job ID...); also the Kafka key,
+  // so all of one aggregate's events share a partition and stay in order.
+  string aggregate_id = 4;
+  // The aggregate's version after this change: 1, 2, 3... Consumers use it
+  // to spot duplicates (<= last applied) and gaps (> last + 1).
+  int64 aggregate_version = 5;
+  // The serialized event message for `type` (e.g. deliverit.order.v1.OrderPlaced).
+  bytes payload = 6;
+}

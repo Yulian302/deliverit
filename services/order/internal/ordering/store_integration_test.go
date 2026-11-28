@@ -4,17 +4,22 @@ package ordering_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
+	"google.golang.org/protobuf/proto"
 
+	eventsv1 "github.com/Yulian302/deliverit/gen/deliverit/events/v1"
+	orderv1 "github.com/Yulian302/deliverit/gen/deliverit/order/v1"
 	"github.com/Yulian302/deliverit/platform/pg"
 	"github.com/Yulian302/deliverit/services/order/db/migrations"
 	"github.com/Yulian302/deliverit/services/order/internal/ordering"
@@ -240,5 +245,160 @@ func TestGetOrder_RoundTrip(t *testing.T) {
 	}
 	if _, err := store.GetOrder(context.Background(), uuid.New()); !errors.Is(err, ordering.ErrNotFound) {
 		t.Fatalf("unknown id: err = %v; want ErrNotFound", err)
+	}
+}
+
+// --- outbox (task 3) ---
+
+func outboxRows(t *testing.T, orderID uuid.UUID) []struct {
+	Topic, Key, EventType string
+	Payload               []byte
+} {
+	t.Helper()
+	rows, err := pool.Query(context.Background(),
+		"SELECT topic, key, event_type, payload FROM outbox WHERE key = $1 ORDER BY id", orderID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []struct {
+		Topic, Key, EventType string
+		Payload               []byte
+	}
+	for rows.Next() {
+		var r struct {
+			Topic, Key, EventType string
+			Payload               []byte
+		}
+		if err := rows.Scan(&r.Topic, &r.Key, &r.EventType, &r.Payload); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func TestPlaceOrder_WritesOrderPlacedEvent(t *testing.T) {
+	o, _, err := ordering.NewPostgresStore(pool).PlaceOrder(context.Background(), placement(t, uuid.New(), "evt", validInput()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := outboxRows(t, o.ID)
+	if len(rows) != 1 {
+		t.Fatalf("%d outbox rows; want 1", len(rows))
+	}
+	r := rows[0]
+	if r.Topic != "orders.events" || r.EventType != "order.placed" {
+		t.Errorf("row = topic %s type %s", r.Topic, r.EventType)
+	}
+	var env eventsv1.Envelope
+	if err := proto.Unmarshal(r.Payload, &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.GetType() != "order.placed" || env.GetAggregateId() != o.ID.String() || env.GetAggregateVersion() != 1 {
+		t.Errorf("envelope = %v", &env)
+	}
+	if id, err := uuid.Parse(env.GetId()); err != nil || id.Version() != 7 {
+		t.Errorf("envelope id %q is not a UUIDv7", env.GetId())
+	}
+	var placed orderv1.OrderPlaced
+	if err := proto.Unmarshal(env.GetPayload(), &placed); err != nil {
+		t.Fatal(err)
+	}
+	if placed.GetOrder().GetId() != o.ID.String() || placed.GetOrder().GetTotalMinor() != o.TotalMinor ||
+		placed.GetOrder().GetStatus() != orderv1.OrderStatus_ORDER_STATUS_PENDING_PAYMENT {
+		t.Errorf("payload order = %v", placed.GetOrder())
+	}
+}
+
+// Review Focus 5: replays write no events.
+func TestPlaceOrder_ConcurrentDuplicatesWriteOneEvent(t *testing.T) {
+	store := ordering.NewPostgresStore(pool)
+	p := placement(t, uuid.New(), "dup-evt", validInput())
+	var wg sync.WaitGroup
+	var first ordering.Order
+	var mu sync.Mutex
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			q := p
+			q.NewID = uuid.Must(uuid.NewV7())
+			o, replayed, err := store.PlaceOrder(context.Background(), q)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if !replayed {
+				mu.Lock()
+				first = o
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if n := len(outboxRows(t, first.ID)); n != 1 {
+		t.Fatalf("%d outbox rows for one order; want 1", n)
+	}
+}
+
+func TestPlaceOrder_FailedAttemptWritesNoEvent(t *testing.T) {
+	bad := validInput()
+	bad.Lines = append(bad.Lines, ordering.Line{MenuItemID: unavailable, Quantity: 1})
+	p := placement(t, uuid.New(), "bad-evt", bad)
+	if _, _, err := ordering.NewPostgresStore(pool).PlaceOrder(context.Background(), p); !errors.Is(err, ordering.ErrInvalidArgument) {
+		t.Fatalf("err = %v", err)
+	}
+	if n := len(outboxRows(t, p.NewID)); n != 0 {
+		t.Fatalf("%d outbox rows after a failed attempt; want 0", n)
+	}
+}
+
+// Review Focus 4 (carried from task 2): the key insert may wait longer than
+// the normal 1s statement timeout for a slow first transaction, and the
+// duplicate must still replay instead of failing.
+func TestPlaceOrder_DuplicateWaitsPastStatementTimeout(t *testing.T) {
+	customer := uuid.New()
+	p := placement(t, customer, "slow", validInput())
+	original := ordering.Order{ID: uuid.Must(uuid.NewV7()), CustomerID: customer, Status: ordering.StatusPendingPayment, TotalMinor: 1, Currency: "UAH", Version: 1}
+	snapshot, err := json.Marshal(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A "first request" that holds the key for 1.5s before committing.
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, "INSERT INTO idempotency_keys (scope, key, request_hash) VALUES ($1, $2, $3)",
+		p.Scope, p.Key, p.RequestHash); err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan error, 1)
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		if _, err := tx.Exec(ctx, "UPDATE idempotency_keys SET response = $3 WHERE scope = $1 AND key = $2",
+			p.Scope, p.Key, snapshot); err != nil {
+			released <- err
+			return
+		}
+		released <- tx.Commit(ctx)
+	}()
+
+	start := time.Now()
+	o, replayed, err := ordering.NewPostgresStore(pool).PlaceOrder(ctx, p)
+	if rerr := <-released; rerr != nil {
+		t.Fatal(rerr)
+	}
+	if err != nil {
+		t.Fatalf("duplicate failed after %v: %v; want a replay", time.Since(start), err)
+	}
+	if !replayed || o.ID != original.ID {
+		t.Fatalf("got order %s replayed=%v; want the original %s replayed", o.ID, replayed, original.ID)
+	}
+	if waited := time.Since(start); waited < time.Second {
+		t.Errorf("returned after %v; the test didn't make it wait", waited)
 	}
 }

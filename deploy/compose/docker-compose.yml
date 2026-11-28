@@ -128,6 +128,22 @@ services:
     # Without it, Docker restarts service endlessly even after it exists successfully.
     restart: "no"
 
+  order-kafka-init:
+    # One-shot: creates Order's Kafka topics (orders.events, orders.events.dlq),
+    # then exits; existing topics are left alone. Auto-create is off on the
+    # broker, so topics only ever come from here.
+    build: { context: ../.., args: { SERVICE: order } }
+    image: deliverit/order:dev
+    command: ["kafka-init"]
+    environment:
+      <<: *go-env
+      SERVICE_NAME: order-kafka-init
+      DATABASE_URL: postgres://order_svc:order_svc@postgres:5432/order_db?sslmode=disable # unused, but required config
+      KAFKA_BROKERS: kafka:9092
+    depends_on:
+      kafka: { condition: service_healthy }
+    restart: "no"
+
   order:
     <<: *go-service
     # Same image as order-migrate; the second build is a cache hit.
@@ -138,9 +154,13 @@ services:
       SERVICE_NAME: order
       HTTP_ADDR: :8081
       DATABASE_URL: postgres://order_svc:order_svc@postgres:5432/order_db?sslmode=disable
+      KAFKA_BROKERS: kafka:9092
     ports: ["8081:8081"]
     depends_on:
       order-migrate: { condition: service_completed_successfully }
+      # Topics must exist before the relay publishes. Kafka going down later
+      # is fine: orders are still accepted and events wait in the outbox.
+      order-kafka-init: { condition: service_completed_successfully }
       otel-lgtm: { condition: service_started }
 
   gateway:

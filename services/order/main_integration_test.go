@@ -11,9 +11,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
+	"github.com/twmb/franz-go/pkg/kadm"
 
 	orderv1 "github.com/Yulian302/deliverit/gen/deliverit/order/v1"
 	"github.com/Yulian302/deliverit/gen/deliverit/order/v1/orderv1connect"
+	"github.com/Yulian302/deliverit/platform/kafka"
+	"github.com/Yulian302/deliverit/platform/kafka/kafkatest"
 )
 
 // The full startup path against a real Postgres: migrate mode creates the
@@ -70,5 +73,31 @@ func TestOrder_MigrateThenServeBecomesReady(t *testing.T) {
 	stop()
 	if err := waitReturn(t, done); err != nil {
 		t.Fatalf("start returned %v after shutdown, want nil", err)
+	}
+}
+
+// kafka-init creates Order's topics with the agreed settings and exits.
+func TestOrder_KafkaInitMode(t *testing.T) {
+	brokers := kafkatest.Start(t)
+	setEnv(t, freeAddr(t), "postgres://u:p@127.0.0.1:1/db") // kafka-init needs no DB
+	t.Setenv("KAFKA_BROKERS", brokers[0])
+	if err := start(context.Background(), []string{"kafka-init"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := kafka.NewClient(brokers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	topics, err := kadm.NewClient(c).ListTopics(context.Background(), "orders.events", "orders.events.dlq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(topics["orders.events"].Partitions); n != 6 {
+		t.Errorf("orders.events has %d partitions; want 6", n)
+	}
+	if n := len(topics["orders.events.dlq"].Partitions); n != 1 {
+		t.Errorf("orders.events.dlq has %d partitions (err %v); want 1", n, topics["orders.events.dlq"].Err)
 	}
 }

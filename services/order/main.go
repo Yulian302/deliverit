@@ -15,19 +15,23 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"connectrpc.com/connect"
 	"connectrpc.com/otelconnect"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/twmb/franz-go/pkg/kadm"
 
 	"github.com/Yulian302/deliverit/gen/deliverit/order/v1/orderv1connect"
 	"github.com/Yulian302/deliverit/platform/config"
 	"github.com/Yulian302/deliverit/platform/health"
 	"github.com/Yulian302/deliverit/platform/httpx"
 	"github.com/Yulian302/deliverit/platform/identity"
+	"github.com/Yulian302/deliverit/platform/kafka"
 	"github.com/Yulian302/deliverit/platform/logging"
+	platformoutbox "github.com/Yulian302/deliverit/platform/outbox"
 	"github.com/Yulian302/deliverit/platform/pg"
 	"github.com/Yulian302/deliverit/platform/rpcx"
 	"github.com/Yulian302/deliverit/platform/run"
@@ -35,6 +39,7 @@ import (
 	"github.com/Yulian302/deliverit/services/order/db/migrations"
 	"github.com/Yulian302/deliverit/services/order/internal/catalog"
 	"github.com/Yulian302/deliverit/services/order/internal/ordering"
+	"github.com/Yulian302/deliverit/services/order/internal/outbox"
 )
 
 // settings is Order's configuration: the shared fields plus its own.
@@ -44,6 +49,35 @@ type settings struct {
 	// MigrateWait is how long `order migrate` waits for Postgres to accept
 	// connections (in compose it often starts before Postgres is ready).
 	MigrateWait time.Duration `env:"MIGRATE_WAIT" envDefault:"60s"`
+
+	// KafkaBrokers is where the outbox relay publishes, comma-separated.
+	// Required by serve and kafka-init only (checked there), so the migrate
+	// job runs without Kafka.
+	KafkaBrokers []string `env:"KAFKA_BROKERS" envSeparator:","`
+	// KafkaReplication is the replication factor kafka-init gives new topics:
+	// 1 for the single local broker, 3 in a real cluster.
+	KafkaReplication int16 `env:"KAFKA_REPLICATION_FACTOR" envDefault:"1"`
+	// OutboxPollInterval is how often the relay looks for new events when
+	// idle: the worst-case delay before an event reaches Kafka.
+	OutboxPollInterval time.Duration `env:"OUTBOX_POLL_INTERVAL" envDefault:"200ms"`
+	// OutboxBatchSize is the most events the relay sends per round.
+	OutboxBatchSize int `env:"OUTBOX_BATCH_SIZE" envDefault:"100"`
+}
+
+// requireKafka checks KAFKA_BROKERS for the modes that need it.
+func (c settings) requireKafka() error {
+	for _, b := range c.KafkaBrokers {
+		if strings.TrimSpace(b) != "" {
+			return nil
+		}
+	}
+	return errors.New("KAFKA_BROKERS: required (comma-separated host:port list)")
+}
+
+// topics are the Kafka topics Order owns; `order kafka-init` creates them.
+var topics = []kafka.Topic{
+	{Name: ordering.TopicOrderEvents, Partitions: 6, Retention: 7 * 24 * time.Hour},
+	{Name: ordering.TopicOrderEvents + ".dlq", Partitions: 1, Retention: 30 * 24 * time.Hour},
 }
 
 // telemetryFlushTimeout bounds how long exit waits for the last spans.
@@ -80,10 +114,12 @@ func start(ctx context.Context, args []string, stdout io.Writer) error {
 		return serve(ctx, cfg, log)
 	case "migrate":
 		return migrate(ctx, cfg, log)
+	case "kafka-init":
+		return kafkaInit(ctx, cfg, log)
 	case "healthcheck":
 		return health.ProbeLocal(ctx, cfg.HTTPAddr)
 	default:
-		return fmt.Errorf("unknown mode %q (want: serve | migrate | healthcheck)", mode)
+		return fmt.Errorf("unknown mode %q (want: serve | migrate | kafka-init | healthcheck)", mode)
 	}
 }
 
@@ -91,6 +127,9 @@ func start(ctx context.Context, args []string, stdout io.Writer) error {
 // has drained. Teardown runs in reverse order of setup (defers): pool closed,
 // then telemetry flushed, so spans from the last requests are not lost.
 func serve(ctx context.Context, cfg settings, log *slog.Logger) (err error) {
+	if err := cfg.requireKafka(); err != nil {
+		return err
+	}
 	shutdownTelemetry, err := telemetry.Setup(ctx, telemetry.Options{
 		ServiceName: cfg.ServiceName,
 		Endpoint:    cfg.OTLPEndpoint,
@@ -115,6 +154,25 @@ func serve(ctx context.Context, cfg settings, log *slog.Logger) (err error) {
 
 	hc := health.New()
 	hc.Add("postgres", pg.ReadyCheck(pool))
+	// No Kafka readiness check on purpose: orders are accepted while Kafka
+	// is down, and their events wait in the outbox until it's back.
+
+	// The outbox relay runs for the server's lifetime. It stops (and the
+	// Kafka client closes) before the pool closes: defers run in reverse.
+	client, err := kafka.NewClient(cfg.KafkaBrokers) // connects lazily
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	relay := platformoutbox.NewRelay(outbox.NewStore(pool, outbox.RelayLockKey), client, log,
+		platformoutbox.Options{PollInterval: cfg.OutboxPollInterval, BatchSize: cfg.OutboxBatchSize})
+	relayCtx, stopRelay := context.WithCancel(ctx)
+	relayDone := make(chan struct{})
+	go func() {
+		defer close(relayDone)
+		_ = relay.Run(relayCtx) // returns nil once relayCtx ends
+	}()
+	defer func() { stopRelay(); <-relayDone }()
 
 	// Application routes: the Connect-RPC API.
 	app := http.NewServeMux()
@@ -192,6 +250,37 @@ func rpcRoute(pool *pgxpool.Pool, log *slog.Logger) (string, http.Handler, error
 		connect.WithInterceptors(tracing, identity.Interceptor(), rpcx.AccessLog(log)),
 	)
 	return path, h, nil
+}
+
+// kafkaInit creates Order's topics (existing ones are left alone), retrying
+// for up to MIGRATE_WAIT while the broker starts. It's the Kafka twin of
+// migrate: a one-off job that runs before Order serves.
+func kafkaInit(ctx context.Context, cfg settings, log *slog.Logger) error {
+	if err := cfg.requireKafka(); err != nil {
+		return err
+	}
+	client, err := kafka.NewClient(cfg.KafkaBrokers)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	adm := kadm.NewClient(client)
+
+	wctx, cancel := context.WithTimeout(ctx, cfg.MigrateWait)
+	defer cancel()
+	for {
+		err := kafka.EnsureTopics(wctx, adm, cfg.KafkaReplication, topics...)
+		if err == nil {
+			log.InfoContext(ctx, "kafka topics ready", slog.Int("topics", len(topics)))
+			return nil
+		}
+		log.WarnContext(ctx, "kafka not ready; retrying", slog.Any("error", err))
+		select {
+		case <-wctx.Done():
+			return fmt.Errorf("kafka-init: gave up after %v: %w", cfg.MigrateWait, err)
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 // migrate waits until Postgres accepts connections (up to cfg.MigrateWait),
