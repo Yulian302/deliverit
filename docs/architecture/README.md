@@ -18,6 +18,7 @@ The diagrams are [Mermaid](https://mermaid.js.org/); GitHub renders them in plac
 Who uses the system and what it depends on.
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 flowchart LR
     customer(["Customer<br/>(curl, later the web app)"])
     ops(["Developer / ops"])
@@ -37,6 +38,7 @@ There is no real payment provider: the **Payment** service plays one (a mock PSP
 Everything `make up` starts ([docker-compose.yml](../../deploy/compose/docker-compose.yml)). Arrows point from caller to callee, or from producer to consumer.
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 flowchart LR
     client(["Client"])
     gw["<b>Gateway</b> :8080<br/>public REST API<br/>JWT check, demo login"]
@@ -62,6 +64,7 @@ Also running: **otel-lgtm** (Tempo, Loki, Prometheus and Grafana on :3000), whic
 One-shot jobs prepare the database and Kafka before the services start. `depends_on` conditions in compose enforce the order.
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 flowchart LR
     pg[("Postgres<br/>healthy")] --> om["order-migrate<br/>(goose)"]
     pg --> pm["payment-migrate<br/>(goose)"]
@@ -86,6 +89,7 @@ Rules that hold everywhere (SPEC §6):
 Every service has the same shape (SPEC §13). Arrows are "calls / depends on". Lint rules ([.golangci.yml](../../.golangci.yml)) enforce the boundaries.
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 flowchart TB
     subgraph svc["services/&lt;name&gt;/"]
         main["main.go<br/>config, wiring, modes: serve | migrate | healthcheck"]
@@ -136,6 +140,7 @@ The modules today:
 `order serve` runs four things for its whole lifetime. They start in this order and stop in reverse (SPEC §9.3).
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 flowchart LR
     subgraph proc["order serve (one process)"]
         http["HTTP server<br/>OrderService RPC<br/>/livez /readyz"]

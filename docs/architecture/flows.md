@@ -17,35 +17,38 @@ Sequence diagrams of what happens at runtime, in the order an order lives throug
 `POST /v1/orders` with an `Idempotency-Key`. Everything Order does happens in **one transaction**, so the order, its idempotency key and its `order.placed` event are saved together or not at all (SPEC §7.1, §8.1).
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 sequenceDiagram
     autonumber
-    actor C as Customer
+    participant C as Customer
     participant G as Gateway
     participant O as Order (ordering)
     participant DB as order_db
 
-    C->>G: POST /v1/orders (Bearer JWT, Idempotency-Key, body)
-    G->>G: verify JWT (EdDSA, issuer, audience, expiry)
-    G->>O: PlaceOrder (Connect) + caller identity headers + 5s deadline
-    O->>O: validate, hash the request body
-    O->>DB: BEGIN
-    O->>DB: INSERT idempotency_keys (scope = customer, key, request_hash)
-    alt the key is new
-        O->>DB: read menu prices (never trust the client's)
-        O->>DB: INSERT orders (PENDING_PAYMENT, version 1) + order_items
-        O->>DB: INSERT outbox order.placed (+ traceparent of this request)
-        O->>DB: store the response on the key row
-        O->>DB: COMMIT
-        O-->>G: the order (PENDING_PAYMENT)
-        G-->>C: 202 Accepted + Location
-    else a duplicate is still in flight
-        Note over O,DB: the INSERT waits on the key's primary key<br/>until the first transaction commits
-        O->>DB: read the stored response
-        O-->>G: the original response, replayed = true
-        G-->>C: 202 + Idempotent-Replayed: true (same body)
-    else same key, different body
-        O-->>G: AlreadyExists
-        G-->>C: 422 idempotency_key_reused
+    rect rgb(255, 255, 255)
+        C->>G: POST /v1/orders (Bearer JWT, Idempotency-Key, body)
+        G->>G: verify JWT (EdDSA, issuer, audience, expiry)
+        G->>O: PlaceOrder (Connect) + caller identity headers + 5s deadline
+        O->>O: validate, hash the request body
+        O->>DB: BEGIN
+        O->>DB: INSERT idempotency_keys (scope = customer, key, request_hash)
+        alt the key is new
+            O->>DB: read menu prices (never trust the client's)
+            O->>DB: INSERT orders (PENDING_PAYMENT, version 1) + order_items
+            O->>DB: INSERT outbox order.placed (+ traceparent of this request)
+            O->>DB: store the response on the key row
+            O->>DB: COMMIT
+            O-->>G: the order (PENDING_PAYMENT)
+            G-->>C: 202 Accepted + Location
+        else a duplicate is still in flight
+            Note over O,DB: the INSERT waits on the key's primary key<br/>until the first transaction commits
+            O->>DB: read the stored response
+            O-->>G: the original response, replayed = true
+            G-->>C: 202 + Idempotent-Replayed: true (same body)
+        else same key, different body
+            O-->>G: AlreadyExists
+            G-->>C: 422 idempotency_key_reused
+        end
     end
 ```
 
@@ -56,26 +59,29 @@ The response doesn't wait for payment: payment happens asynchronously (sections 
 Moves `outbox` rows to Kafka. One relay per database is active (advisory lock). Delivery is **at least once**: a row is marked sent only after Kafka acknowledged it (SPEC §8.2).
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 sequenceDiagram
     autonumber
     participant R as Relay (Order)
     participant DB as order_db
     participant K as Kafka orders.events
 
-    R->>DB: pg_try_advisory_lock (on a dedicated connection)
-    Note over R,DB: other instances retry every 500ms,<br/>and take over if this connection dies
-    loop every 200ms when idle
-        R->>DB: BEGIN
-        R->>DB: SELECT … FROM outbox WHERE sent_at IS NULL<br/>ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED
-        R->>K: ProduceSync(batch), key = order ID,<br/>headers event-type + traceparent, acks=all
-        alt Kafka acknowledged
-            K-->>R: ok
-            R->>DB: UPDATE outbox SET sent_at = now()
-            R->>DB: COMMIT
-        else Kafka down or slow
-            K-->>R: error
-            R->>DB: ROLLBACK (rows stay unsent)
-            R->>R: back off 200ms → 5s (jitter), then retry the same rows
+    rect rgb(255, 255, 255)
+        R->>DB: pg_try_advisory_lock (on a dedicated connection)
+        Note over R,DB: other instances retry every 500ms,<br/>and take over if this connection dies
+        loop every 200ms when idle
+            R->>DB: BEGIN
+            R->>DB: SELECT … FROM outbox WHERE sent_at IS NULL<br/>ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED
+            R->>K: ProduceSync(batch), key = order ID,<br/>headers event-type + traceparent, acks=all
+            alt Kafka acknowledged
+                K-->>R: ok
+                R->>DB: UPDATE outbox SET sent_at = now()
+                R->>DB: COMMIT
+            else Kafka down or slow
+                K-->>R: error
+                R->>DB: ROLLBACK (rows stay unsent)
+                R->>R: back off 200ms → 5s (jitter), then retry the same rows
+            end
         end
     end
 ```
@@ -87,6 +93,7 @@ If the relay dies between Kafka's ack and the `COMMIT`, those rows are published
 Order consumes its own `orders.events` (group `order-payment`) and pays for each new order. The call to Payment runs **inside** the inbox transaction. That's safe because `Authorize` is idempotent per order: if the transaction rolls back and the event is retried, Payment returns the same payment.
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 sequenceDiagram
     autonumber
     participant K as Kafka orders.events
@@ -96,28 +103,30 @@ sequenceDiagram
     participant P as Payment
     participant PDB as payment_db
 
-    K->>W: record order.placed (key = order ID)
-    W->>W: decode the Envelope, start a CONSUMER span
-    W->>DB: BEGIN
-    W->>DB: INSERT processed_messages (group, event ID) ON CONFLICT DO NOTHING
-    Note over W,DB: 0 rows → duplicate: ROLLBACK, mark the offset, done
-    W->>DB: lock aggregate_versions (group, order ID), check version = last + 1
-    W->>PC: Authorize(order ID, total, currency)
-    PC->>P: Authorize (2s per attempt, up to 3, through the breaker)
-    P->>PDB: INSERT payments … ON CONFLICT (order_id) DO NOTHING
-    Note over P,PDB: the order ID is the idempotency key:<br/>a repeat returns the existing payment
-    P-->>PC: Payment {status, id}
-    alt AUTHORIZED
-        W->>DB: UPDATE orders SET status = AWAITING_RESTAURANT, version + 1<br/>WHERE id = … AND status = PENDING_PAYMENT
-        W->>DB: INSERT outbox order.payment_authorized
-    else FAILED (declined) or VOIDED
-        W->>DB: UPDATE orders SET status = FAILED … WHERE status = PENDING_PAYMENT
-        W->>DB: INSERT outbox order.failed (payment_declined / payment_timeout)
-    else outcome unknown (timeouts, Payment down, breaker open)
-        Note over W: change nothing: the order stays PENDING_PAYMENT<br/>and the sweep resolves it (section 4)
+    rect rgb(255, 255, 255)
+        K->>W: record order.placed (key = order ID)
+        W->>W: decode the Envelope, start a CONSUMER span
+        W->>DB: BEGIN
+        W->>DB: INSERT processed_messages (group, event ID) ON CONFLICT DO NOTHING
+        Note over W,DB: 0 rows → duplicate: ROLLBACK, mark the offset, done
+        W->>DB: lock aggregate_versions (group, order ID), check version = last + 1
+        W->>PC: Authorize(order ID, total, currency)
+        PC->>P: Authorize (2s per attempt, up to 3, through the breaker)
+        P->>PDB: INSERT payments … ON CONFLICT (order_id) DO NOTHING
+        Note over P,PDB: the order ID is the idempotency key:<br/>a repeat returns the existing payment
+        P-->>PC: Payment {status, id}
+        alt AUTHORIZED
+            W->>DB: UPDATE orders SET status = AWAITING_RESTAURANT, version + 1<br/>WHERE id = … AND status = PENDING_PAYMENT
+            W->>DB: INSERT outbox order.payment_authorized
+        else FAILED (declined) or VOIDED
+            W->>DB: UPDATE orders SET status = FAILED … WHERE status = PENDING_PAYMENT
+            W->>DB: INSERT outbox order.failed (payment_declined / payment_timeout)
+        else outcome unknown (timeouts, Payment down, breaker open)
+            Note over W: change nothing: the order stays PENDING_PAYMENT<br/>and the sweep resolves it (section 4)
+        end
+        W->>DB: UPDATE aggregate_versions, COMMIT
+        W->>K: mark the offset (committed in the background)
     end
-    W->>DB: UPDATE aggregate_versions, COMMIT
-    W->>K: mark the offset (committed in the background)
 ```
 
 Two edge cases:
@@ -130,6 +139,7 @@ Two edge cases:
 The case that makes this whole step necessary: Payment **did** authorize, but its answer never arrived (`PSP_TIMEOUT_RATE=1` simulates it). "Unknown" must never become "failed" (SPEC §8.5).
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 sequenceDiagram
     autonumber
     participant W as Payment worker
@@ -137,32 +147,34 @@ sequenceDiagram
     participant DB as order_db
     participant P as Payment
 
-    W->>P: Authorize(order 42)
-    Note over P: stores AUTHORIZED, then never answers
-    W--xP: 2s timeout, 3 attempts
-    Note over W: outcome unknown → order 42 stays PENDING_PAYMENT
+    rect rgb(255, 255, 255)
+        W->>P: Authorize(order 42)
+        Note over P: stores AUTHORIZED, then never answers
+        W--xP: 2s timeout, 3 attempts
+        Note over W: outcome unknown → order 42 stays PENDING_PAYMENT
 
-    S->>DB: BEGIN
-    S->>DB: next PENDING_PAYMENT order older than 30s,<br/>after the cursor, FOR UPDATE SKIP LOCKED
-    DB-->>S: order 42 (locked until COMMIT)
-    S->>P: GetPayment(order 42)  (asked first, never Authorize first)
-    alt payment found
-        P-->>S: AUTHORIZED
-        S->>DB: → AWAITING_RESTAURANT + order.payment_authorized
-    else not found, and younger than 5 min
-        P-->>S: NotFound
-        S->>P: Authorize(order 42) with the same key
-        P-->>S: the result
-        S->>DB: move the order on as in section 3
-    else not found, and older than 5 min
-        P-->>S: NotFound
-        S->>P: Void(order 42)
-        Note over P: records a VOIDED tombstone,<br/>so a late Authorize can't succeed
-        S->>DB: → FAILED (payment_timeout) + order.failed
-    else Payment unreachable
-        Note over S: leave it: next round. Never fail an order<br/>while an authorization might still be live
+        S->>DB: BEGIN
+        S->>DB: next PENDING_PAYMENT order older than 30s,<br/>after the cursor, FOR UPDATE SKIP LOCKED
+        DB-->>S: order 42 (locked until COMMIT)
+        S->>P: GetPayment(order 42)  (asked first, never Authorize first)
+        alt payment found
+            P-->>S: AUTHORIZED
+            S->>DB: → AWAITING_RESTAURANT + order.payment_authorized
+        else not found, and younger than 5 min
+            P-->>S: NotFound
+            S->>P: Authorize(order 42) with the same key
+            P-->>S: the result
+            S->>DB: move the order on as in section 3
+        else not found, and older than 5 min
+            P-->>S: NotFound
+            S->>P: Void(order 42)
+            Note over P: records a VOIDED tombstone,<br/>so a late Authorize can't succeed
+            S->>DB: → FAILED (payment_timeout) + order.failed
+        else Payment unreachable
+            Note over S: leave it: next round. Never fail an order<br/>while an authorization might still be live
+        end
+        S->>DB: COMMIT
     end
-    S->>DB: COMMIT
 ```
 
 Each round visits every pending order at most once: the cursor `(created_at, id)` moves past orders it can't resolve yet.
@@ -172,14 +184,22 @@ Each round visits every pending order at most once: the cursor `(created_at, id)
 The Payment client wraps every attempt in a breaker (`sony/gobreaker`). Only `Unavailable` and `DeadlineExceeded` count as failures. A decline, `NotFound` or a rejected request means Payment is working.
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 stateDiagram-v2
     [*] --> Closed
-    Closed --> Closed: success (failure count reset)
     Closed --> Open: 5 failed attempts in a row
     Open --> HalfOpen: after 10s
-    Open --> Open: any call fails at once,<br/>never reaches Payment (outcome unknown)
     HalfOpen --> Closed: the one probe succeeds
     HalfOpen --> Open: the probe fails
+    note right of Closed
+        calls go through;
+        a success resets the count
+    end note
+    note right of Open
+        every call fails at once
+        without reaching Payment
+        (outcome unknown)
+    end note
 ```
 
 While it's open, the worker leaves new orders `PENDING_PAYMENT` in under a millisecond each, so an outage never stalls a partition. Once Payment is back, the sweep's calls close the breaker again and the pending orders get paid.
@@ -189,6 +209,7 @@ While it's open, the worker leaves new orders `PENDING_PAYMENT` in under a milli
 `platform/consumer` is generic: Order's payment worker is just the `Handler` plugged into it. One goroutine per partition gives per-order ordering, with partitions running in parallel (SPEC §8.2, §9.2).
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 flowchart TB
     kafka[["Kafka: 6 partitions"]]
     poll["poll loop<br/>PollRecords(max 100)<br/>never waits on a handler"]
@@ -221,6 +242,7 @@ A record is marked only after it was **applied, found to be a duplicate, or dead
 The W3C `traceparent` travels with every hop, including through the database and Kafka, so placing an order is **one** trace in Tempo (SPEC §9.5, §14.3). `make smoke` checks it.
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 flowchart LR
     a["gateway<br/>SERVER POST /v1/orders"] --> b["gateway<br/>CLIENT PlaceOrder"]
     b -- "HTTP headers" --> c["order<br/>SERVER PlaceOrder"]

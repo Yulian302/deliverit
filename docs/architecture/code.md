@@ -9,6 +9,7 @@ Notation: `+` exported, `-` unexported; `..|>` implements an interface; `-->` us
 The generic machinery that applies each Kafka event exactly once. A service only supplies a `Handler`.
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 classDiagram
     direction LR
     class Consumer {
@@ -92,6 +93,7 @@ classDiagram
 The relay is generic; the SQL is Order's (sqlc).
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 classDiagram
     direction LR
     class Relay {
@@ -138,6 +140,7 @@ classDiagram
 The standard service layering: transport → rules → storage.
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 classDiagram
     direction LR
     class Handler {
@@ -208,6 +211,7 @@ classDiagram
 ## 4. The payment step in Order: `services/order/internal/payment` + `ordering`
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 classDiagram
     direction LR
     class Client {

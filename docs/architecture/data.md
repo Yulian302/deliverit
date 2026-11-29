@@ -5,6 +5,7 @@ What is stored where, which states an order and a payment go through, and what t
 ## 1. order_db (owned by Order)
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 erDiagram
     restaurants ||--o{ menu_items : "has"
     restaurants ||--o{ orders : "receives"
@@ -93,6 +94,7 @@ Partial index `outbox (id) WHERE sent_at IS NULL`: the relay only ever reads uns
 ## 2. payment_db (owned by Payment)
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 erDiagram
     payments {
         uuid order_id PK "the idempotency key"
@@ -113,6 +115,7 @@ There's no foreign key to `orders`: it's another service's database. The link is
 The full machine from SPEC §5. Transitions marked ✅ exist in code; the rest come in later tasks (cancel in task 6, then the restaurant and delivery slices).
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 stateDiagram-v2
     [*] --> PENDING_PAYMENT: PlaceOrder
     PENDING_PAYMENT --> AWAITING_RESTAURANT: payment authorized ✅
@@ -135,6 +138,7 @@ stateDiagram-v2
 ## 4. Payment state machine
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 stateDiagram-v2
     [*] --> AUTHORIZED: Authorize (new order ID)
     [*] --> FAILED: Authorize declined
@@ -164,6 +168,7 @@ The key is the order ID, so all of an order's events land in one partition, in o
 Every record's value is a protobuf **Envelope** ([envelope.proto](../../proto/deliverit/events/v1/envelope.proto)) around the event message:
 
 ```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 classDiagram
     class Envelope {
         string id  "UUIDv7, the dedup key"
