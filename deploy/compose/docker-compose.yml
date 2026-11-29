@@ -196,12 +196,14 @@ services:
       HTTP_ADDR: :8082
       DATABASE_URL: postgres://payment_svc:payment_svc@postgres:5432/payment_db?sslmode=disable
       # Chaos for the resilience demos (SPEC §14), all off by default.
-      # Change one and `docker compose up -d payment` to apply it.
-      PSP_LATENCY: 0s          # added to every call...
-      PSP_LATENCY_JITTER: 0s   # ...plus up to this much more
-      PSP_FAIL_RATE: 0         # fraction of Authorize calls answered UNAVAILABLE
-      PSP_DECLINE_RATE: 0      # fraction of new authorizations declined
-      PSP_TIMEOUT_RATE: 0      # fraction that authorize, then never answer
+      # Set one in your shell to apply it, e.g.
+      #   PSP_FAIL_RATE=1 docker compose up -d payment
+      # and run the same command without it to switch it off again.
+      PSP_LATENCY: ${PSP_LATENCY:-0s}               # added to every call...
+      PSP_LATENCY_JITTER: ${PSP_LATENCY_JITTER:-0s} # ...plus up to this much more
+      PSP_FAIL_RATE: ${PSP_FAIL_RATE:-0}            # fraction of Authorize calls answered UNAVAILABLE
+      PSP_DECLINE_RATE: ${PSP_DECLINE_RATE:-0}      # fraction of new authorizations declined
+      PSP_TIMEOUT_RATE: ${PSP_TIMEOUT_RATE:-0}      # fraction that authorize, then never answer
     ports: ["8082:8082"]
     depends_on:
       payment-migrate: { condition: service_completed_successfully }

@@ -250,7 +250,9 @@ classDiagram
         +NewSweep(pool, Client, log, SweepOptions) Sweep
         +Run(ctx) error
         +Round(ctx) int
+        +Voids(ctx) int
         -one(ctx, before, cursor)
+        -void(ctx, before, cursor)
         -decide(ctx, Pending) PaymentResult, decided
     }
     class SweepOptions {
@@ -263,6 +265,8 @@ classDiagram
         <<package functions>>
         +ApplyPaymentResult(ctx, tx, orderID, PaymentResult) applied, current
         +NextPendingPayment(ctx, tx, before, after) Pending, ok
+        +NextPendingVoid(ctx, tx, before, after) VoidPending, ok
+        +ClearVoidPending(ctx, tx, orderID)
     }
     class PaymentResult {
         +Authorized bool

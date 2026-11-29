@@ -1,11 +1,11 @@
 # DeliverIt architecture
 
-How the system works today (end of slice 2, task 5b), drawn at different levels. The design and its reasons are in [SPEC.md](../SPEC.md); these pages show what is **built**. Parts the spec plans but that don't exist yet (Dispatch, Location, the web app, the simulator) are left out or marked *planned*.
+How the system works today (end of slice 2), drawn at different levels. The design and its reasons are in [SPEC.md](../SPEC.md); these pages show what is **built**. Parts the spec plans but that don't exist yet (Dispatch, Location, the web app, the simulator) are left out or marked *planned*.
 
 | Page | What it shows |
 |---|---|
 | this page | the system as a whole: containers, how they talk, the layers inside each service, and what runs inside Order |
-| [flows.md](flows.md) | runtime behaviour as sequence diagrams: placing an order, the outbox relay, the payment worker, the sweep, the circuit breaker, the consumer's internals |
+| [flows.md](flows.md) | runtime behaviour as sequence diagrams: placing an order, the outbox relay, the payment worker, the sweep, the circuit breaker, cancelling, the consumer's internals |
 | [data.md](data.md) | data: the databases (ER diagrams), the state machines, Kafka topics and events |
 | [code.md](code.md) | code structure as UML class diagrams: the platform packages and the payment step |
 
@@ -42,7 +42,7 @@ Everything `make up` starts ([docker-compose.yml](../../deploy/compose/docker-co
 flowchart LR
     client(["Client"])
     gw["<b>Gateway</b> :8080<br/>public REST API<br/>JWT check, demo login"]
-    order["<b>Order</b> :8081<br/>catalog, orders, idempotency<br/>outbox relay, payment worker, sweep"]
+    order["<b>Order</b> :8081<br/>catalog, orders, idempotency, cancel<br/>outbox relay, payment worker, sweep"]
     pay["<b>Payment</b> :8082<br/>mock payment provider<br/>(chaos settings)"]
     kafka[["<b>Kafka</b> 4.4, KRaft, 1 broker<br/>orders.events<br/>orders.events.dlq"]]
     odb[("<b>order_db</b><br/>Postgres, role order_svc")]
@@ -132,7 +132,7 @@ The modules today:
 | Service | Modules (`internal/`) |
 |---|---|
 | Gateway | `api` (HTTP handlers, problem+json), `auth` (EdDSA JWT, demo users) |
-| Order | `catalog` (restaurants, menus), `ordering` (orders, idempotency, transitions), `outbox` (Order's outbox store), `payment` (Payment client, worker, sweep) |
+| Order | `catalog` (restaurants, menus), `ordering` (orders, idempotency, transitions, cancel), `outbox` (Order's outbox store), `payment` (Payment client, worker, sweep: authorize and void) |
 | Payment | `payments` (authorize, capture, void, chaos) |
 
 ## 4. Inside the Order process
@@ -146,7 +146,7 @@ flowchart LR
         http["HTTP server<br/>OrderService RPC<br/>/livez /readyz"]
         relay["Outbox relay<br/>1 goroutine, only while it<br/>holds the advisory lock"]
         cons["Payment consumer<br/>1 goroutine per assigned partition"]
-        sweep["Payment sweep<br/>1 goroutine, a round every 30s"]
+        sweep["Payment sweep<br/>1 goroutine, a round every 30s:<br/>pending payments, then pending voids"]
         pool[("pgx pool")]
         kcl["Kafka client"]
         pcl["Payment client<br/>retries + breaker"]

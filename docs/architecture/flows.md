@@ -7,8 +7,9 @@ Sequence diagrams of what happens at runtime, in the order an order lives throug
 3. [The payment worker](#3-the-payment-worker) (Kafka → Payment → order moves on)
 4. [The sweep](#4-the-sweep-when-the-outcome-is-unknown) (when the outcome is unknown)
 5. [The circuit breaker](#5-the-circuit-breaker)
-6. [Inside the consumer](#6-inside-the-consumer) (partitions, retries, DLQ)
-7. [One trace across everything](#7-one-trace-across-everything)
+6. [Cancelling an order](#6-cancelling-an-order) (and voiding its payment)
+7. [Inside the consumer](#7-inside-the-consumer) (partitions, retries, DLQ)
+8. [One trace across everything](#8-one-trace-across-everything)
 
 ---
 
@@ -204,7 +205,63 @@ stateDiagram-v2
 
 While it's open, the worker leaves new orders `PENDING_PAYMENT` in under a millisecond each, so an outage never stalls a partition. Once Payment is back, the sweep's calls close the breaker again and the pending orders get paid.
 
-## 6. Inside the consumer
+## 6. Cancelling an order
+
+A customer can cancel while the order is `PENDING_PAYMENT` or `AWAITING_RESTAURANT`. The cancel itself touches only Order's database, so it works even while Payment is down. The void follows asynchronously, through the same outbox → worker path, with the sweep as a backstop.
+
+```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
+sequenceDiagram
+    autonumber
+    participant C as Customer
+    participant G as Gateway
+    participant O as Order (RPC)
+    participant DB as order_db
+    participant W as Payment worker
+    participant S as Sweep
+    participant P as Payment
+
+    rect rgb(255, 255, 255)
+        C->>G: POST /v1/orders/{id}/cancel (Idempotency-Key)
+        G->>O: CancelOrder(id), caller = the customer
+        O->>DB: BEGIN
+        O->>DB: UPDATE orders SET status = CANCELLED, void_pending = true, version + 1<br/>WHERE id = … AND customer_id = caller<br/>AND status IN (PENDING_PAYMENT, AWAITING_RESTAURANT)
+        alt 1 row
+            O->>DB: INSERT outbox order.cancelled, COMMIT
+            O-->>G: the order (CANCELLED)
+            G-->>C: 200
+        else 0 rows, already CANCELLED
+            O-->>G: the order, replayed
+            G-->>C: 200, Idempotent-Replayed: true
+        else 0 rows, another state
+            G-->>C: 409 order_not_cancellable
+        end
+
+        Note over W: relay → Kafka → worker, as in sections 2–3
+        W->>P: Void(order ID)
+        alt voided
+            P-->>W: VOIDED (or a tombstone if it had no payment)
+            W->>DB: void_pending = false (in the inbox transaction)
+        else outcome unknown (Payment down, breaker open)
+            Note over W: leave void_pending set, the event is done
+            S->>DB: next order with void_pending, older than 30s,<br/>FOR UPDATE SKIP LOCKED
+            S->>P: Void(order ID), every round until it works
+            S->>DB: void_pending = false, COMMIT
+        end
+    end
+```
+
+Why every cancel voids, even of an order that was never paid: the worker's `Authorize` may still be on its way, or may have committed at Payment and timed out for us. The void either releases that authorization or leaves a `VOIDED` tombstone, which turns a late `Authorize` into a no-op. No cancelled order can end with money reserved.
+
+Races, all settled by the order's row lock and conditional updates:
+
+| Race | Result |
+|---|---|
+| Cancel vs. the worker's payment transition | Whichever commits first wins. If cancel wins, the worker's `UPDATE … WHERE status = PENDING_PAYMENT` matches nothing; it sees `CANCELLED` and voids. If payment wins, the cancel applies from `AWAITING_RESTAURANT`. |
+| `order.placed` and `order.cancelled` | Same key, so same partition: always processed in that order. |
+| Cancel repeated | The second finds `CANCELLED` and writes nothing: one event, one void. |
+
+## 7. Inside the consumer
 
 `platform/consumer` is generic: Order's payment worker is just the `Handler` plugged into it. One goroutine per partition gives per-order ordering, with partitions running in parallel (SPEC §8.2, §9.2).
 
@@ -237,7 +294,7 @@ flowchart TB
 
 A record is marked only after it was **applied, found to be a duplicate, or dead-lettered**. A crash at any point therefore means redelivery, never loss, and redelivery is harmless because of the inbox.
 
-## 7. One trace across everything
+## 8. One trace across everything
 
 The W3C `traceparent` travels with every hop, including through the database and Kafka, so placing an order is **one** trace in Tempo (SPEC §9.5, §14.3). `make smoke` checks it.
 

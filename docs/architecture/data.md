@@ -37,6 +37,7 @@ erDiagram
         double delivery_lng
         text delivery_address
         int version "bumped on every change"
+        boolean void_pending "cancelled, payment not voided yet"
         timestamptz created_at
         timestamptz updated_at
     }
@@ -91,6 +92,8 @@ The tables come in three groups:
 
 Partial index `outbox (id) WHERE sent_at IS NULL`: the relay only ever reads unsent rows, so the index stays tiny however many rows have been sent.
 
+`orders.void_pending` is set by a cancel, in the same transaction, and cleared once Payment confirmed the void (by the payment worker, or by the sweep if Payment was down). It's bookkeeping, not a state: clearing it bumps no version and writes no event. Its partial index `(updated_at, id) WHERE void_pending` holds only the few orders still waiting.
+
 ## 2. payment_db (owned by Payment)
 
 ```mermaid
@@ -112,7 +115,7 @@ There's no foreign key to `orders`: it's another service's database. The link is
 
 ## 3. Order state machine
 
-The full machine from SPEC §5. Transitions marked ✅ exist in code; the rest come in later tasks (cancel in task 6, then the restaurant and delivery slices).
+The full machine from SPEC §5. Transitions marked ✅ exist in code; the rest come with the restaurant and delivery slices.
 
 ```mermaid
 %%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
@@ -120,9 +123,9 @@ stateDiagram-v2
     [*] --> PENDING_PAYMENT: PlaceOrder
     PENDING_PAYMENT --> AWAITING_RESTAURANT: payment authorized ✅
     PENDING_PAYMENT --> FAILED: declined, voided,<br/>or unpaid after 5 min ✅
-    PENDING_PAYMENT --> CANCELLED: customer cancels (task 6)
+    PENDING_PAYMENT --> CANCELLED: customer cancels ✅
     AWAITING_RESTAURANT --> PREPARING: restaurant accepts (planned)
-    AWAITING_RESTAURANT --> CANCELLED: reject, 2-min timeout,<br/>or customer cancels (planned)
+    AWAITING_RESTAURANT --> CANCELLED: customer cancels ✅<br/>reject, 2-min timeout (planned)
     PREPARING --> READY: ready (planned)
     PREPARING --> CANCELLED: job unassignable (planned)
     READY --> PICKED_UP: picked up (planned)
@@ -133,7 +136,7 @@ stateDiagram-v2
     DELIVERED --> [*]
 ```
 
-✅ = built (task 5b). Every transition is a conditional `UPDATE … WHERE status = <expected>` that bumps `version` and writes an event to the outbox in the same transaction (SPEC §8.4). A transition that doesn't apply is logged, never forced.
+✅ = built (slice 2). Every cancel sets `void_pending`, and the payment is voided afterwards. Every transition is a conditional `UPDATE … WHERE status = <expected>` that bumps `version` and writes an event to the outbox in the same transaction (SPEC §8.4). A transition that doesn't apply is logged, never forced.
 
 ## 4. Payment state machine
 
@@ -144,7 +147,7 @@ stateDiagram-v2
     [*] --> FAILED: Authorize declined
     [*] --> VOIDED: Void before any Authorize<br/>(tombstone, amount 0)
     AUTHORIZED --> CAPTURED: Capture (on delivery, planned caller)
-    AUTHORIZED --> VOIDED: Void (timeout, cancel)
+    AUTHORIZED --> VOIDED: Void (order cancelled,<br/>or failed after authorizing)
     CAPTURED --> [*]
     VOIDED --> [*]
     FAILED --> [*]
@@ -189,9 +192,14 @@ classDiagram
         string order_id
         string reason
     }
+    class OrderCancelled {
+        string order_id
+        string reason
+    }
     Envelope ..> OrderPlaced : type order.placed
     Envelope ..> OrderPaymentAuthorized : type order.payment_authorized
     Envelope ..> OrderFailed : type order.failed
+    Envelope ..> OrderCancelled : type order.cancelled
 ```
 
 | Type | Version | Written when | Payload |
@@ -199,6 +207,7 @@ classDiagram
 | `order.placed` | 1 | the order is created | `OrderPlaced` (the whole order) |
 | `order.payment_authorized` | 2 | `PENDING_PAYMENT → AWAITING_RESTAURANT` | `OrderPaymentAuthorized` |
 | `order.failed` | 2 | `PENDING_PAYMENT → FAILED` | `OrderFailed`, reason `payment_declined` or `payment_timeout` |
+| `order.cancelled` | 2 or 3 | `PENDING_PAYMENT` or `AWAITING_RESTAURANT → CANCELLED` | `OrderCancelled`, reason `customer_cancelled` |
 
 Record headers: `event-type` (so consumers can skip records without decoding them), `traceparent` / `tracestate` (the trace), and on dead letters `dlq-error`, `dlq-source-topic`, `dlq-source-partition`, `dlq-source-offset`, `dlq-attempts`.
 
