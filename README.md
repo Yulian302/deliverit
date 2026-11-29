@@ -127,3 +127,5 @@ One real request runs through every layer, can be followed as a single trace, an
 ## Design
 
 [docs/SPEC.md](docs/SPEC.md) is the full MVP design: services, events, state machines, failure handling, and the acceptance criteria each slice works toward.
+
+[docs/architecture/](docs/architecture/README.md) shows what is built so far, as diagrams: the containers and the layers inside each service, sequence diagrams of placing and paying for an order, the databases and state machines, and UML class diagrams of the platform packages.
