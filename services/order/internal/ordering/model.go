@@ -109,3 +109,25 @@ func DistanceKm(lat1, lng1, lat2, lng2 float64) float64 {
 		math.Cos(lat1*rad)*math.Cos(lat2*rad)*math.Sin(dLng/2)*math.Sin(dLng/2)
 	return 2 * earthRadiusKm * math.Asin(math.Sqrt(h))
 }
+
+// Why an order failed (OrderFailed.reason).
+const (
+	ReasonPaymentDeclined = "payment_declined"
+	ReasonPaymentTimeout  = "payment_timeout"
+)
+
+// PaymentResult is what the payment step decided for an order: authorized
+// (with Payment's payment ID), or not, with the failure reason.
+type PaymentResult struct {
+	Authorized bool
+	PaymentID  uuid.UUID
+	Reason     string // ReasonPayment*, when not Authorized
+}
+
+// Pending is an order still waiting for its payment, as the sweep sees it.
+type Pending struct {
+	ID         uuid.UUID
+	TotalMinor int64
+	Currency   string
+	CreatedAt  time.Time
+}

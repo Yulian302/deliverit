@@ -156,8 +156,16 @@ services:
       HTTP_ADDR: :8081
       DATABASE_URL: postgres://order_svc:order_svc@postgres:5432/order_db?sslmode=disable
       KAFKA_BROKERS: kafka:9092
+      PAYMENT_URL: http://payment:8082
+      # The sweep that resolves orders whose payment outcome is unknown.
+      PAYMENT_SWEEP_INTERVAL: 30s
+      PAYMENT_SWEEP_GRACE: 30s   # orders younger than this are the worker's
+      PAYMENT_TIMEOUT: 5m        # unpaid after this → voided, then FAILED
     ports: ["8081:8081"]
     depends_on:
+      # Not strictly needed (orders are accepted and wait while Payment is
+      # down), but a clean start has no breaker noise in the logs.
+      payment: { condition: service_healthy }
       order-migrate: { condition: service_completed_successfully }
       # Topics must exist before the relay publishes. Kafka going down later
       # is fine: orders are still accepted and events wait in the outbox.

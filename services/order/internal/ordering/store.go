@@ -35,26 +35,7 @@ const (
 // writeOrderPlaced writes the order.placed event (aggregate version 1) to
 // the outbox through tx.
 func writeOrderPlaced(ctx context.Context, tx pgx.Tx, o Order) error {
-	payload, err := proto.Marshal(&orderv1.OrderPlaced{Order: orderToProto(o)})
-	if err != nil {
-		return fmt.Errorf("ordering store: encode order.placed: %w", err)
-	}
-	eventID, err := uuid.NewV7()
-	if err != nil {
-		return err
-	}
-	env, err := proto.Marshal(&eventsv1.Envelope{
-		Id:               eventID.String(),
-		Type:             EventTypeOrderPlaced,
-		OccurredAt:       timestamppb.New(o.CreatedAt),
-		AggregateId:      o.ID.String(),
-		AggregateVersion: int64(o.Version),
-		Payload:          payload,
-	})
-	if err != nil {
-		return fmt.Errorf("ordering store: encode envelope: %w", err)
-	}
-	return outbox.Write(ctx, tx, eventID, TopicOrderEvents, o.ID.String(), EventTypeOrderPlaced, env)
+	return writeEvent(ctx, tx, o.ID, EventTypeOrderPlaced, int64(o.Version), o.CreatedAt, &orderv1.OrderPlaced{Order: orderToProto(o)})
 }
 
 // PostgresStore implements Store on Postgres through sqlc-generated queries.
@@ -268,4 +249,88 @@ func (s *PostgresStore) GetOrder(ctx context.Context, id uuid.UUID) (Order, erro
 		o.Items = append(o.Items, Item{MenuItemID: it.MenuItemID, Name: it.Name, UnitPriceMinor: it.UnitPriceMinor, Quantity: int(it.Quantity)})
 	}
 	return o, nil
+}
+
+// Event types of the payment step's transitions.
+const (
+	EventTypeOrderPaymentAuthorized = "order.payment_authorized"
+	EventTypeOrderFailed            = "order.failed"
+)
+
+// ApplyPaymentResult moves a PENDING_PAYMENT order on, inside tx: to
+// AWAITING_RESTAURANT if r.Authorized, else to FAILED; it bumps the order's
+// version and writes the matching event to the outbox (after the update, so
+// the order's row lock keeps its events in commit order).
+//
+// The update is conditional (SPEC §8.4): if the order already left
+// PENDING_PAYMENT, nothing changes and applied is false; current then says
+// where the order is, for the caller to log. Never forced.
+func ApplyPaymentResult(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, r PaymentResult) (applied bool, current Status, err error) {
+	q := dbgen.New(tx)
+	to, eventType := StatusFailed, EventTypeOrderFailed
+	if r.Authorized {
+		to, eventType = StatusAwaitingRestaurant, EventTypeOrderPaymentAuthorized
+	}
+	row, err := q.TransitionFromPending(ctx, dbgen.TransitionFromPendingParams{ID: orderID, ToStatus: string(to)})
+	if errors.Is(err, pgx.ErrNoRows) {
+		st, err := q.GetOrderStatus(ctx, orderID)
+		if err != nil {
+			return false, "", fmt.Errorf("ordering store: read status of %s: %w", orderID, err)
+		}
+		return false, Status(st.Status), nil
+	}
+	if err != nil {
+		return false, "", fmt.Errorf("ordering store: transition %s: %w", orderID, err)
+	}
+
+	var payload proto.Message = &orderv1.OrderFailed{OrderId: orderID.String(), Reason: r.Reason}
+	if r.Authorized {
+		payload = &orderv1.OrderPaymentAuthorized{OrderId: orderID.String(), PaymentId: r.PaymentID.String()}
+	}
+	if err := writeEvent(ctx, tx, orderID, eventType, int64(row.Version), row.UpdatedAt, payload); err != nil {
+		return false, "", err
+	}
+	return true, to, nil
+}
+
+// NextPendingPayment locks, for the rest of tx, the oldest PENDING_PAYMENT
+// order created before before and after the cursor after (in (created_at,
+// id) order; the zero Pending starts at the beginning) that no other
+// transaction holds; ok is false if there is none.
+func NextPendingPayment(ctx context.Context, tx pgx.Tx, before time.Time, after Pending) (p Pending, ok bool, err error) {
+	row, err := dbgen.New(tx).NextPendingPayment(ctx, dbgen.NextPendingPaymentParams{
+		Before: before, AfterCreatedAt: after.CreatedAt, AfterID: after.ID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Pending{}, false, nil
+	}
+	if err != nil {
+		return Pending{}, false, fmt.Errorf("ordering store: next pending payment: %w", err)
+	}
+	return Pending{ID: row.ID, TotalMinor: row.TotalMinor, Currency: row.Currency, CreatedAt: row.CreatedAt.UTC()}, true, nil
+}
+
+// writeEvent wraps payload in an Envelope (a fresh UUIDv7 event ID) and
+// writes it to the outbox through tx.
+func writeEvent(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, eventType string, version int64, at time.Time, payload proto.Message) error {
+	body, err := proto.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("ordering store: encode %s: %w", eventType, err)
+	}
+	eventID, err := uuid.NewV7()
+	if err != nil {
+		return err
+	}
+	env, err := proto.Marshal(&eventsv1.Envelope{
+		Id:               eventID.String(),
+		Type:             eventType,
+		OccurredAt:       timestamppb.New(at),
+		AggregateId:      orderID.String(),
+		AggregateVersion: version,
+		Payload:          body,
+	})
+	if err != nil {
+		return fmt.Errorf("ordering store: encode envelope: %w", err)
+	}
+	return outbox.Write(ctx, tx, eventID, TopicOrderEvents, orderID.String(), eventType, env)
 }

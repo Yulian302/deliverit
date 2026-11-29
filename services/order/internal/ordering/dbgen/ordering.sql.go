@@ -141,6 +141,22 @@ func (q *Queries) GetOrderItems(ctx context.Context, orderID uuid.UUID) ([]GetOr
 	return items, nil
 }
 
+const getOrderStatus = `-- name: GetOrderStatus :one
+SELECT status, version FROM orders WHERE id = $1
+`
+
+type GetOrderStatusRow struct {
+	Status  string
+	Version int32
+}
+
+func (q *Queries) GetOrderStatus(ctx context.Context, id uuid.UUID) (GetOrderStatusRow, error) {
+	row := q.db.QueryRow(ctx, getOrderStatus, id)
+	var i GetOrderStatusRow
+	err := row.Scan(&i.Status, &i.Version)
+	return i, err
+}
+
 const getRestaurantLocation = `-- name: GetRestaurantLocation :one
 SELECT lat, lng FROM restaurants WHERE id = $1
 `
@@ -244,6 +260,46 @@ func (q *Queries) InsertOrderItem(ctx context.Context, arg InsertOrderItemParams
 	return err
 }
 
+const nextPendingPayment = `-- name: NextPendingPayment :one
+SELECT id, total_minor, currency, created_at FROM orders
+WHERE status = 'PENDING_PAYMENT' AND created_at < $1
+  AND (created_at, id) > ($2::timestamptz, $3::uuid)
+ORDER BY created_at, id
+LIMIT 1
+FOR UPDATE SKIP LOCKED
+`
+
+type NextPendingPaymentParams struct {
+	Before         time.Time
+	AfterCreatedAt time.Time
+	AfterID        uuid.UUID
+}
+
+type NextPendingPaymentRow struct {
+	ID         uuid.UUID
+	TotalMinor int64
+	Currency   string
+	CreatedAt  time.Time
+}
+
+// The oldest order still waiting for payment that was created before
+// @before and comes after the cursor (@after_created_at, @after_id) in
+// (created_at, id) order, locked for the rest of the transaction. The cursor
+// lets one sweep round visit each pending order once, even those it leaves
+// pending. SKIP LOCKED: orders another sweep is working on are skipped, so
+// sweeps share the work.
+func (q *Queries) NextPendingPayment(ctx context.Context, arg NextPendingPaymentParams) (NextPendingPaymentRow, error) {
+	row := q.db.QueryRow(ctx, nextPendingPayment, arg.Before, arg.AfterCreatedAt, arg.AfterID)
+	var i NextPendingPaymentRow
+	err := row.Scan(
+		&i.ID,
+		&i.TotalMinor,
+		&i.Currency,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const setIdempotencyResponse = `-- name: SetIdempotencyResponse :exec
 UPDATE idempotency_keys SET response = $1 WHERE scope = $2 AND key = $3
 `
@@ -269,4 +325,30 @@ SELECT set_config('statement_timeout', $1::text, true)
 func (q *Queries) SetLocalStatementTimeout(ctx context.Context, ms string) error {
 	_, err := q.db.Exec(ctx, setLocalStatementTimeout, ms)
 	return err
+}
+
+const transitionFromPending = `-- name: TransitionFromPending :one
+UPDATE orders SET status = $1, version = version + 1, updated_at = now()
+WHERE id = $2 AND status = 'PENDING_PAYMENT'
+RETURNING version, updated_at
+`
+
+type TransitionFromPendingParams struct {
+	ToStatus string
+	ID       uuid.UUID
+}
+
+type TransitionFromPendingRow struct {
+	Version   int32
+	UpdatedAt time.Time
+}
+
+// The payment step's transitions (SPEC §8.4): conditional on the order still
+// being PENDING_PAYMENT, so of a racing worker and sweep only one applies.
+// No row: the order already left PENDING_PAYMENT.
+func (q *Queries) TransitionFromPending(ctx context.Context, arg TransitionFromPendingParams) (TransitionFromPendingRow, error) {
+	row := q.db.QueryRow(ctx, transitionFromPending, arg.ToStatus, arg.ID)
+	var i TransitionFromPendingRow
+	err := row.Scan(&i.Version, &i.UpdatedAt)
+	return i, err
 }

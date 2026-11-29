@@ -13,9 +13,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -25,10 +27,13 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 
 	"github.com/Yulian302/deliverit/gen/deliverit/order/v1/orderv1connect"
+	"github.com/Yulian302/deliverit/gen/deliverit/payment/v1/paymentv1connect"
 	"github.com/Yulian302/deliverit/platform/config"
+	"github.com/Yulian302/deliverit/platform/consumer"
 	"github.com/Yulian302/deliverit/platform/health"
 	"github.com/Yulian302/deliverit/platform/httpx"
 	"github.com/Yulian302/deliverit/platform/identity"
+	"github.com/Yulian302/deliverit/platform/inbox"
 	"github.com/Yulian302/deliverit/platform/kafka"
 	"github.com/Yulian302/deliverit/platform/logging"
 	platformoutbox "github.com/Yulian302/deliverit/platform/outbox"
@@ -40,6 +45,7 @@ import (
 	"github.com/Yulian302/deliverit/services/order/internal/catalog"
 	"github.com/Yulian302/deliverit/services/order/internal/ordering"
 	"github.com/Yulian302/deliverit/services/order/internal/outbox"
+	"github.com/Yulian302/deliverit/services/order/internal/payment"
 )
 
 // settings is Order's configuration: the shared fields plus its own.
@@ -62,6 +68,24 @@ type settings struct {
 	OutboxPollInterval time.Duration `env:"OUTBOX_POLL_INTERVAL" envDefault:"200ms"`
 	// OutboxBatchSize is the most events the relay sends per round.
 	OutboxBatchSize int `env:"OUTBOX_BATCH_SIZE" envDefault:"100"`
+
+	// PaymentURL is the Payment service (Connect-RPC). Required by serve only.
+	PaymentURL string `env:"PAYMENT_URL"`
+	// PaymentSweepInterval is how often the sweep looks for orders whose
+	// payment outcome is unknown.
+	PaymentSweepInterval time.Duration `env:"PAYMENT_SWEEP_INTERVAL" envDefault:"30s"`
+	// PaymentSweepGrace: orders younger than this are left to the worker.
+	PaymentSweepGrace time.Duration `env:"PAYMENT_SWEEP_GRACE" envDefault:"30s"`
+	// PaymentTimeout: an order still unpaid after this is voided and failed.
+	PaymentTimeout time.Duration `env:"PAYMENT_TIMEOUT" envDefault:"5m"`
+}
+
+// requirePayment checks PAYMENT_URL for serve.
+func (c settings) requirePayment() error {
+	if strings.TrimSpace(c.PaymentURL) == "" {
+		return errors.New("PAYMENT_URL: required (the Payment service's base URL, e.g. http://payment:8082)")
+	}
+	return nil
 }
 
 // requireKafka checks KAFKA_BROKERS for the modes that need it.
@@ -130,6 +154,9 @@ func serve(ctx context.Context, cfg settings, log *slog.Logger) (err error) {
 	if err := cfg.requireKafka(); err != nil {
 		return err
 	}
+	if err := cfg.requirePayment(); err != nil {
+		return err
+	}
 	shutdownTelemetry, err := telemetry.Setup(ctx, telemetry.Options{
 		ServiceName: cfg.ServiceName,
 		Endpoint:    cfg.OTLPEndpoint,
@@ -174,6 +201,25 @@ func serve(ctx context.Context, cfg settings, log *slog.Logger) (err error) {
 	}()
 	defer func() { stopRelay(); <-relayDone }()
 
+	// The payment step (SPEC §7.1 step 5): the worker consumes order.placed,
+	// the sweep reconciles what it couldn't resolve. Both stop before the
+	// relay (registered after it, so their defers run first): consumers →
+	// relay → pool, as in SPEC §9.3.
+	payments, err := newPaymentClient(cfg.PaymentURL, log)
+	if err != nil {
+		return err
+	}
+	cons, err := consumer.New(cfg.KafkaBrokers, inbox.New(pool, payment.ConsumerGroup), payment.NewWorker(payments, log), log,
+		consumer.Options{Group: payment.ConsumerGroup, Topics: []string{ordering.TopicOrderEvents}})
+	if err != nil {
+		return err
+	}
+	sweep := payment.NewSweep(pool, payments, log, payment.SweepOptions{
+		Interval: cfg.PaymentSweepInterval, Grace: cfg.PaymentSweepGrace, Timeout: cfg.PaymentTimeout,
+	})
+	stopPayments := background(ctx, cons.Run, sweep.Run)
+	defer stopPayments()
+
 	// Application routes: the Connect-RPC API.
 	app := http.NewServeMux()
 	path, rpc, err := rpcRoute(pool, log)
@@ -202,6 +248,39 @@ func serve(ctx context.Context, cfg settings, log *slog.Logger) (err error) {
 
 	return run.ServeHTTP(ctx, log, srv, hc, cfg.ShutdownGrace)
 }
+
+// background runs each fn in its own goroutine until the returned stop is
+// called (or ctx ends); stop cancels them and waits until all have returned.
+func background(ctx context.Context, fns ...func(context.Context) error) (stop func()) {
+	bctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	for _, fn := range fns {
+		wg.Go(func() { _ = fn(bctx) }) // each returns nil once bctx ends
+	}
+	return func() { cancel(); wg.Wait() }
+}
+
+// newPaymentClient builds Order's Payment client: h2c, a CLIENT span per
+// call (so Payment's span joins the order's trace), then retries and the
+// circuit breaker (payment.Client).
+func newPaymentClient(baseURL string, log *slog.Logger) (*payment.Client, error) {
+	tracing, err := otelconnect.NewInterceptor()
+	if err != nil {
+		return nil, fmt.Errorf("otelconnect: %w", err)
+	}
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	httpClient := &http.Client{Transport: &http.Transport{
+		Protocols:   protocols,
+		DialContext: (&net.Dialer{Timeout: paymentDialTimeout}).DialContext,
+	}}
+	rpc := paymentv1connect.NewPaymentServiceClient(httpClient, baseURL, connect.WithInterceptors(tracing))
+	return payment.NewClient(rpc, log, payment.ClientOptions{}), nil
+}
+
+// paymentDialTimeout bounds connecting to Payment (each attempt also has
+// payment.Client's 2s budget).
+const paymentDialTimeout = time.Second
 
 // orderServer is the whole OrderService: each package's Handler embeds
 // UnimplementedOrderServiceHandler, and Go resolves each method to the
