@@ -181,7 +181,8 @@ func inTx(t *testing.T, fn func(tx pgx.Tx)) {
 
 // End to end through the real relay, Kafka and consumer: an order whose
 // payment can't be reached doesn't hold up the next one, and an event
-// delivered twice authorizes once (RF 2, RF 4).
+// delivered twice authorizes once (RF 2, RF 4), and a cancelled order's
+// payment is voided.
 func TestWorker_EndToEnd(t *testing.T) {
 	brokers := kafkatest.Start(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -243,6 +244,13 @@ func TestWorker_EndToEnd(t *testing.T) {
 	time.Sleep(500 * time.Millisecond) // the duplicate may sit on another partition
 	if n := f.nFor("Authorize", ok.ID); n != 1 {
 		t.Errorf("Authorize for the duplicated order = %d, want 1 (the inbox skips the copy)", n)
+	}
+
+	// Cancel a paid order: order.cancelled reaches the worker, which voids.
+	cancelOrder(t, marker)
+	waitFor(t, 20*time.Second, "the cancelled order voided", func() bool { return !voidPending(t, marker.ID) })
+	if n := f.nFor("Void", marker.ID); n != 1 {
+		t.Errorf("Void for the cancelled order = %d, want 1", n)
 	}
 }
 

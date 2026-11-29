@@ -47,6 +47,9 @@ const (
 	OrderServicePlaceOrderProcedure = "/deliverit.order.v1.OrderService/PlaceOrder"
 	// OrderServiceGetOrderProcedure is the fully-qualified name of the OrderService's GetOrder RPC.
 	OrderServiceGetOrderProcedure = "/deliverit.order.v1.OrderService/GetOrder"
+	// OrderServiceCancelOrderProcedure is the fully-qualified name of the OrderService's CancelOrder
+	// RPC.
+	OrderServiceCancelOrderProcedure = "/deliverit.order.v1.OrderService/CancelOrder"
 )
 
 // OrderServiceClient is a client for the deliverit.order.v1.OrderService service.
@@ -68,6 +71,14 @@ type OrderServiceClient interface {
 	// restaurant, or ops. Errors: NOT_FOUND (missing, or not visible to the
 	// caller: the two are indistinguishable on purpose), UNAUTHENTICATED.
 	GetOrder(context.Context, *v1.GetOrderRequest) (*v1.GetOrderResponse, error)
+	// CancelOrder cancels an order for its customer, while it is
+	// PENDING_PAYMENT or AWAITING_RESTAURANT. The order's payment is voided
+	// afterwards, asynchronously. Idempotent: cancelling a CANCELLED order
+	// returns it with replayed = true and changes nothing.
+	// Errors: NOT_FOUND (missing, or not the caller's), FAILED_PRECONDITION
+	// (the order is in a state that can't be cancelled), UNAUTHENTICATED,
+	// PERMISSION_DENIED (not a customer).
+	CancelOrder(context.Context, *v1.CancelOrderRequest) (*v1.CancelOrderResponse, error)
 }
 
 // NewOrderServiceClient constructs a client for the deliverit.order.v1.OrderService service. By
@@ -105,6 +116,12 @@ func NewOrderServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(orderServiceMethods.ByName("GetOrder")),
 			connect.WithClientOptions(opts...),
 		),
+		cancelOrder: connect.NewClient[v1.CancelOrderRequest, v1.CancelOrderResponse](
+			httpClient,
+			baseURL+OrderServiceCancelOrderProcedure,
+			connect.WithSchema(orderServiceMethods.ByName("CancelOrder")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -114,6 +131,7 @@ type orderServiceClient struct {
 	getMenu         *connect.Client[v1.GetMenuRequest, v1.GetMenuResponse]
 	placeOrder      *connect.Client[v1.PlaceOrderRequest, v1.PlaceOrderResponse]
 	getOrder        *connect.Client[v1.GetOrderRequest, v1.GetOrderResponse]
+	cancelOrder     *connect.Client[v1.CancelOrderRequest, v1.CancelOrderResponse]
 }
 
 // ListRestaurants calls deliverit.order.v1.OrderService.ListRestaurants.
@@ -152,6 +170,15 @@ func (c *orderServiceClient) GetOrder(ctx context.Context, req *v1.GetOrderReque
 	return nil, err
 }
 
+// CancelOrder calls deliverit.order.v1.OrderService.CancelOrder.
+func (c *orderServiceClient) CancelOrder(ctx context.Context, req *v1.CancelOrderRequest) (*v1.CancelOrderResponse, error) {
+	response, err := c.cancelOrder.CallUnary(ctx, connect.NewRequest(req))
+	if response != nil {
+		return response.Msg, err
+	}
+	return nil, err
+}
+
 // OrderServiceHandler is an implementation of the deliverit.order.v1.OrderService service.
 type OrderServiceHandler interface {
 	// ListRestaurants returns restaurants near a point, nearest first.
@@ -171,6 +198,14 @@ type OrderServiceHandler interface {
 	// restaurant, or ops. Errors: NOT_FOUND (missing, or not visible to the
 	// caller: the two are indistinguishable on purpose), UNAUTHENTICATED.
 	GetOrder(context.Context, *v1.GetOrderRequest) (*v1.GetOrderResponse, error)
+	// CancelOrder cancels an order for its customer, while it is
+	// PENDING_PAYMENT or AWAITING_RESTAURANT. The order's payment is voided
+	// afterwards, asynchronously. Idempotent: cancelling a CANCELLED order
+	// returns it with replayed = true and changes nothing.
+	// Errors: NOT_FOUND (missing, or not the caller's), FAILED_PRECONDITION
+	// (the order is in a state that can't be cancelled), UNAUTHENTICATED,
+	// PERMISSION_DENIED (not a customer).
+	CancelOrder(context.Context, *v1.CancelOrderRequest) (*v1.CancelOrderResponse, error)
 }
 
 // NewOrderServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -204,6 +239,12 @@ func NewOrderServiceHandler(svc OrderServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(orderServiceMethods.ByName("GetOrder")),
 		connect.WithHandlerOptions(opts...),
 	)
+	orderServiceCancelOrderHandler := connect.NewUnaryHandlerSimple(
+		OrderServiceCancelOrderProcedure,
+		svc.CancelOrder,
+		connect.WithSchema(orderServiceMethods.ByName("CancelOrder")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/deliverit.order.v1.OrderService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case OrderServiceListRestaurantsProcedure:
@@ -214,6 +255,8 @@ func NewOrderServiceHandler(svc OrderServiceHandler, opts ...connect.HandlerOpti
 			orderServicePlaceOrderHandler.ServeHTTP(w, r)
 		case OrderServiceGetOrderProcedure:
 			orderServiceGetOrderHandler.ServeHTTP(w, r)
+		case OrderServiceCancelOrderProcedure:
+			orderServiceCancelOrderHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -237,4 +280,8 @@ func (UnimplementedOrderServiceHandler) PlaceOrder(context.Context, *v1.PlaceOrd
 
 func (UnimplementedOrderServiceHandler) GetOrder(context.Context, *v1.GetOrderRequest) (*v1.GetOrderResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("deliverit.order.v1.OrderService.GetOrder is not implemented"))
+}
+
+func (UnimplementedOrderServiceHandler) CancelOrder(context.Context, *v1.CancelOrderRequest) (*v1.CancelOrderResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("deliverit.order.v1.OrderService.CancelOrder is not implemented"))
 }

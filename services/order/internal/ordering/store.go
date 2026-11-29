@@ -222,14 +222,18 @@ func (s *PostgresStore) create(ctx context.Context, q *dbgen.Queries, p Placemen
 
 // GetOrder implements Store.
 func (s *PostgresStore) GetOrder(ctx context.Context, id uuid.UUID) (Order, error) {
-	r, err := s.q.GetOrder(ctx, id)
+	return getOrder(ctx, s.q, id)
+}
+
+func getOrder(ctx context.Context, q *dbgen.Queries, id uuid.UUID) (Order, error) {
+	r, err := q.GetOrder(ctx, id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Order{}, fmt.Errorf("order %s: %w", id, ErrNotFound)
 	}
 	if err != nil {
 		return Order{}, fmt.Errorf("ordering store: get order: %w", err)
 	}
-	items, err := s.q.GetOrderItems(ctx, id)
+	items, err := q.GetOrderItems(ctx, id)
 	if err != nil {
 		return Order{}, fmt.Errorf("ordering store: get items: %w", err)
 	}
@@ -249,6 +253,81 @@ func (s *PostgresStore) GetOrder(ctx context.Context, id uuid.UUID) (Order, erro
 		o.Items = append(o.Items, Item{MenuItemID: it.MenuItemID, Name: it.Name, UnitPriceMinor: it.UnitPriceMinor, Quantity: int(it.Quantity)})
 	}
 	return o, nil
+}
+
+// EventTypeOrderCancelled is the event CancelOrder writes.
+const EventTypeOrderCancelled = "order.cancelled"
+
+// CancelOrder implements Store in one transaction: the conditional update
+// (which also sets void_pending) and the order.cancelled event, written
+// after the update so the row lock keeps the order's events in commit order.
+// When the update matches nothing, the order's owner and status say why.
+func (s *PostgresStore) CancelOrder(ctx context.Context, id, customerID uuid.UUID, from []Status) (o Order, replayed bool, err error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Order{}, false, fmt.Errorf("ordering store: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }() // no-op after Commit
+	q := dbgen.New(tx)
+
+	statuses := make([]string, len(from))
+	for i, st := range from {
+		statuses[i] = string(st)
+	}
+	row, err := q.CancelOrder(ctx, dbgen.CancelOrderParams{ID: id, CustomerID: customerID, FromStatuses: statuses})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		owner, err := q.GetOrderOwner(ctx, id)
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && owner.CustomerID != customerID {
+			return Order{}, false, fmt.Errorf("order %s: %w", id, ErrNotFound)
+		}
+		if err != nil {
+			return Order{}, false, fmt.Errorf("ordering store: read owner of %s: %w", id, err)
+		}
+		if Status(owner.Status) != StatusCancelled {
+			return Order{}, false, fmt.Errorf("%w: the order is %s", ErrNotCancellable, owner.Status)
+		}
+		replayed = true
+	case err != nil:
+		return Order{}, false, fmt.Errorf("ordering store: cancel %s: %w", id, err)
+	default:
+		payload := &orderv1.OrderCancelled{OrderId: id.String(), Reason: ReasonCustomerCancelled}
+		if err := writeEvent(ctx, tx, id, EventTypeOrderCancelled, int64(row.Version), row.UpdatedAt, payload); err != nil {
+			return Order{}, false, err
+		}
+	}
+	if o, err = getOrder(ctx, q, id); err != nil {
+		return Order{}, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Order{}, false, fmt.Errorf("ordering store: commit: %w", err)
+	}
+	return o, replayed, nil
+}
+
+// NextPendingVoid locks, for the rest of tx, the oldest cancelled order
+// whose payment still needs voiding, cancelled before before and after the
+// cursor after (in (Since, ID) order; the zero VoidPending starts at the
+// beginning), that no other transaction holds; ok is false if there is none.
+func NextPendingVoid(ctx context.Context, tx pgx.Tx, before time.Time, after VoidPending) (v VoidPending, ok bool, err error) {
+	row, err := dbgen.New(tx).NextPendingVoid(ctx, dbgen.NextPendingVoidParams{
+		Before: before, AfterUpdatedAt: after.Since, AfterID: after.ID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return VoidPending{}, false, nil
+	}
+	if err != nil {
+		return VoidPending{}, false, fmt.Errorf("ordering store: next pending void: %w", err)
+	}
+	return VoidPending{ID: row.ID, Since: row.UpdatedAt}, true, nil
+}
+
+// ClearVoidPending records, inside tx, that the order's payment was voided.
+func ClearVoidPending(ctx context.Context, tx pgx.Tx, orderID uuid.UUID) error {
+	if err := dbgen.New(tx).ClearVoidPending(ctx, orderID); err != nil {
+		return fmt.Errorf("ordering store: clear void_pending of %s: %w", orderID, err)
+	}
+	return nil
 }
 
 // Event types of the payment step's transitions.

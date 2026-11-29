@@ -71,3 +71,30 @@ FOR UPDATE SKIP LOCKED;
 
 -- name: GetOrderStatus :one
 SELECT status, version FROM orders WHERE id = @id;
+
+-- name: CancelOrder :one
+-- A customer's cancel (SPEC §5): conditional on the order being the
+-- customer's and in one of @from_statuses. It marks the payment for voiding.
+-- No row: missing, someone else's, or not cancellable (GetOrderOwner tells).
+UPDATE orders
+SET status = 'CANCELLED', void_pending = true, version = version + 1, updated_at = now()
+WHERE id = @id AND customer_id = @customer_id AND status = ANY(@from_statuses::text[])
+RETURNING version, updated_at;
+
+-- name: GetOrderOwner :one
+SELECT status, customer_id FROM orders WHERE id = @id;
+
+-- name: NextPendingVoid :one
+-- The oldest cancelled order whose payment still needs voiding, changed
+-- before @before and after the cursor (@after_updated_at, @after_id), locked
+-- for the rest of the transaction; SKIP LOCKED as in NextPendingPayment.
+SELECT id, updated_at FROM orders
+WHERE void_pending AND updated_at < @before
+  AND (updated_at, id) > (@after_updated_at::timestamptz, @after_id::uuid)
+ORDER BY updated_at, id
+LIMIT 1
+FOR UPDATE SKIP LOCKED;
+
+-- name: ClearVoidPending :exec
+-- The payment was voided. updated_at is left alone: no state changed.
+UPDATE orders SET void_pending = false WHERE id = @id;

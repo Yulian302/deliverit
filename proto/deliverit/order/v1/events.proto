@@ -28,3 +28,11 @@ message OrderFailed {
   // Why: "payment_declined" or "payment_timeout".
   string reason = 2;
 }
+
+// OrderCancelled: envelope type "order.cancelled". The order moved to
+// CANCELLED; its payment is to be voided.
+message OrderCancelled {
+  string order_id = 1;
+  // Why: "customer_cancelled".
+  string reason = 2;
+}

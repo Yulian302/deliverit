@@ -38,7 +38,8 @@ func resultFor(out Outcome) (ordering.PaymentResult, error) {
 
 // NewWorker returns the consumer handler of the payment step (SPEC §7.1
 // step 5): for each order.placed, authorize the order's total and move the
-// order on, inside the inbox transaction tx. Other event types are ignored.
+// order on, inside the inbox transaction tx; for each order.cancelled, void
+// the order's payment. Other event types are ignored.
 //
 // Calling Payment inside the transaction is safe because Authorize is
 // idempotent per order: if the transaction rolls back and the event is
@@ -51,52 +52,95 @@ func resultFor(out Outcome) (ordering.PaymentResult, error) {
 //   - The order already left PENDING_PAYMENT (the sweep got there first):
 //     nothing changes. If it ended FAILED or CANCELLED while this payment is
 //     authorized, the payment is voided, so no money stays reserved.
+//
+// order.cancelled: Void (which releases an authorization, or records a
+// tombstone if Payment has none yet, so a late Authorize can't succeed),
+// then clear the order's void_pending flag. Unknown → nil, the flag stays
+// set, and the sweep voids it later.
 func NewWorker(c *Client, log *slog.Logger) consumer.Handler {
 	return func(ctx context.Context, tx pgx.Tx, ev consumer.Event) error {
-		if ev.Type != ordering.EventTypeOrderPlaced {
-			return nil
-		}
-		var placed orderv1.OrderPlaced
-		if err := proto.Unmarshal(ev.Payload, &placed); err != nil {
-			return consumer.Permanent(fmt.Errorf("decode order.placed: %w", err))
-		}
-		id, err := uuid.Parse(placed.GetOrder().GetId())
-		if err != nil {
-			return consumer.Permanent(fmt.Errorf("order.placed order id %q: %w", placed.GetOrder().GetId(), err))
-		}
-		log := log.With("order_id", id)
-
-		out, err := c.Authorize(ctx, id, placed.GetOrder().GetTotalMinor(), placed.GetOrder().GetCurrency())
-		switch {
-		case errors.Is(err, ErrUnknown):
-			log.WarnContext(ctx, "payment outcome unknown; order left for the sweep", "error", err)
-			return nil
-		case errors.Is(err, ErrRejected):
-			return consumer.Permanent(err)
-		case err != nil:
-			return err
-		}
-		r, err := resultFor(out)
-		if err != nil {
-			return consumer.Permanent(err)
-		}
-		applied, current, err := ordering.ApplyPaymentResult(ctx, tx, id, r)
-		if err != nil {
-			return err
-		}
-		if applied {
-			return nil
-		}
-		log.InfoContext(ctx, "order transition not applied",
-			"from", ordering.StatusPendingPayment, "result_authorized", r.Authorized, "current", current)
-		if r.Authorized && (current == ordering.StatusFailed || current == ordering.StatusCancelled) {
-			// Retried with the event if it fails: Authorize and Void both
-			// return the same answer when repeated.
-			if err := c.Void(ctx, id); err != nil {
-				return fmt.Errorf("void payment of %s order %s: %w", current, id, err)
-			}
-			log.InfoContext(ctx, "voided the payment of an order that no longer needs it", "current", current)
+		switch ev.Type {
+		case ordering.EventTypeOrderPlaced:
+			return authorize(ctx, tx, c, log, ev)
+		case ordering.EventTypeOrderCancelled:
+			return voidCancelled(ctx, tx, c, log, ev)
 		}
 		return nil
 	}
+}
+
+// authorize handles order.placed (see NewWorker).
+func authorize(ctx context.Context, tx pgx.Tx, c *Client, log *slog.Logger, ev consumer.Event) error {
+	var placed orderv1.OrderPlaced
+	if err := proto.Unmarshal(ev.Payload, &placed); err != nil {
+		return consumer.Permanent(fmt.Errorf("decode order.placed: %w", err))
+	}
+	id, err := uuid.Parse(placed.GetOrder().GetId())
+	if err != nil {
+		return consumer.Permanent(fmt.Errorf("order.placed order id %q: %w", placed.GetOrder().GetId(), err))
+	}
+	log = log.With("order_id", id)
+
+	out, err := c.Authorize(ctx, id, placed.GetOrder().GetTotalMinor(), placed.GetOrder().GetCurrency())
+	switch {
+	case errors.Is(err, ErrUnknown):
+		log.WarnContext(ctx, "payment outcome unknown; order left for the sweep", "error", err)
+		return nil
+	case errors.Is(err, ErrRejected):
+		return consumer.Permanent(err)
+	case err != nil:
+		return err
+	}
+	r, err := resultFor(out)
+	if err != nil {
+		return consumer.Permanent(err)
+	}
+	applied, current, err := ordering.ApplyPaymentResult(ctx, tx, id, r)
+	if err != nil {
+		return err
+	}
+	if applied {
+		return nil
+	}
+	log.InfoContext(ctx, "order transition not applied",
+		"from", ordering.StatusPendingPayment, "result_authorized", r.Authorized, "current", current)
+	if r.Authorized && (current == ordering.StatusFailed || current == ordering.StatusCancelled) {
+		// Retried with the event if it fails: Authorize and Void both
+		// return the same answer when repeated.
+		if err := c.Void(ctx, id); err != nil {
+			return fmt.Errorf("void payment of %s order %s: %w", current, id, err)
+		}
+		log.InfoContext(ctx, "voided the payment of an order that no longer needs it", "current", current)
+	}
+	return nil
+}
+
+// voidCancelled handles order.cancelled (see NewWorker). Void is idempotent,
+// so a retried event, or the sweep getting there too, does no harm.
+func voidCancelled(ctx context.Context, tx pgx.Tx, c *Client, log *slog.Logger, ev consumer.Event) error {
+	var cancelled orderv1.OrderCancelled
+	if err := proto.Unmarshal(ev.Payload, &cancelled); err != nil {
+		return consumer.Permanent(fmt.Errorf("decode order.cancelled: %w", err))
+	}
+	id, err := uuid.Parse(cancelled.GetOrderId())
+	if err != nil {
+		return consumer.Permanent(fmt.Errorf("order.cancelled order id %q: %w", cancelled.GetOrderId(), err))
+	}
+	log = log.With("order_id", id)
+
+	err = c.Void(ctx, id)
+	switch {
+	case errors.Is(err, ErrUnknown):
+		log.WarnContext(ctx, "void outcome unknown; left for the sweep", "error", err)
+		return nil
+	case errors.Is(err, ErrRejected):
+		return consumer.Permanent(fmt.Errorf("void payment of cancelled order %s: %w", id, err))
+	case err != nil:
+		return err
+	}
+	if err := ordering.ClearVoidPending(ctx, tx, id); err != nil {
+		return err
+	}
+	log.InfoContext(ctx, "voided the payment of a cancelled order")
+	return nil
 }

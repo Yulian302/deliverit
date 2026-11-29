@@ -16,6 +16,7 @@ const (
 	CodeNotFound             = "not_found"
 	CodeInternal             = "internal" // same code httpx.Recover uses for panics
 	CodeIdempotencyKeyReused = "idempotency_key_reused"
+	CodeOrderNotCancellable  = "order_not_cancellable"
 	CodeUpstreamUnavailable  = "upstream_unavailable"
 	CodeUpstreamTimeout      = "upstream_timeout"
 	CodeUpstreamError        = "upstream_error"

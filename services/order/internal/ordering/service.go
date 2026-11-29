@@ -38,9 +38,15 @@ type Placement struct {
 //     same key waits for the first to finish. If the transaction fails, no
 //     trace of the key is left, so a retry starts fresh.
 //   - GetOrder returns ErrNotFound for an unknown ID.
+//   - CancelOrder is one transaction: if the order is customerID's and in
+//     one of from, it becomes CANCELLED (its payment marked for voiding,
+//     order.cancelled written) and is returned. Already CANCELLED: returned
+//     unchanged with replayed = true. Missing or someone else's: ErrNotFound.
+//     Any other state: ErrNotCancellable.
 type Store interface {
 	PlaceOrder(ctx context.Context, p Placement) (o Order, replayed bool, err error)
 	GetOrder(ctx context.Context, id uuid.UUID) (Order, error)
+	CancelOrder(ctx context.Context, id, customerID uuid.UUID, from []Status) (o Order, replayed bool, err error)
 }
 
 // Service holds the ordering rules. It knows nothing about HTTP, RPC or SQL.
@@ -104,6 +110,25 @@ func (s *Service) Get(ctx context.Context, caller identity.Identity, id uuid.UUI
 		return Order{}, fmt.Errorf("get order %s: %w", id, ErrNotFound)
 	}
 	return o, nil
+}
+
+// Cancel cancels the caller's order (SPEC §5), if it is still in a state its
+// customer may cancel it in. Repeating it is harmless: an order already
+// cancelled comes back with replayed = true. Only the order's customer may
+// cancel; anyone else's order is ErrNotFound, as in Get.
+func (s *Service) Cancel(ctx context.Context, caller identity.Identity, id uuid.UUID) (o Order, replayed bool, err error) {
+	if caller.Role != identity.RoleCustomer {
+		return Order{}, false, fmt.Errorf("%w: only customers cancel orders", ErrPermissionDenied)
+	}
+	customerID, err := uuid.Parse(caller.UserID)
+	if err != nil {
+		return Order{}, false, fmt.Errorf("%w: caller id is not a UUID", ErrUnauthenticated)
+	}
+	o, replayed, err = s.store.CancelOrder(ctx, id, customerID, CustomerCancellable)
+	if err != nil {
+		return Order{}, false, fmt.Errorf("cancel order: %w", err)
+	}
+	return o, replayed, nil
 }
 
 func canSee(c identity.Identity, o Order) bool {

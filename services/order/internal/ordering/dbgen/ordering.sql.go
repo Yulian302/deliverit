@@ -12,6 +12,44 @@ import (
 	"github.com/google/uuid"
 )
 
+const cancelOrder = `-- name: CancelOrder :one
+UPDATE orders
+SET status = 'CANCELLED', void_pending = true, version = version + 1, updated_at = now()
+WHERE id = $1 AND customer_id = $2 AND status = ANY($3::text[])
+RETURNING version, updated_at
+`
+
+type CancelOrderParams struct {
+	ID           uuid.UUID
+	CustomerID   uuid.UUID
+	FromStatuses []string
+}
+
+type CancelOrderRow struct {
+	Version   int32
+	UpdatedAt time.Time
+}
+
+// A customer's cancel (SPEC §5): conditional on the order being the
+// customer's and in one of @from_statuses. It marks the payment for voiding.
+// No row: missing, someone else's, or not cancellable (GetOrderOwner tells).
+func (q *Queries) CancelOrder(ctx context.Context, arg CancelOrderParams) (CancelOrderRow, error) {
+	row := q.db.QueryRow(ctx, cancelOrder, arg.ID, arg.CustomerID, arg.FromStatuses)
+	var i CancelOrderRow
+	err := row.Scan(&i.Version, &i.UpdatedAt)
+	return i, err
+}
+
+const clearVoidPending = `-- name: ClearVoidPending :exec
+UPDATE orders SET void_pending = false WHERE id = $1
+`
+
+// The payment was voided. updated_at is left alone: no state changed.
+func (q *Queries) ClearVoidPending(ctx context.Context, id uuid.UUID) error {
+	_, err := q.db.Exec(ctx, clearVoidPending, id)
+	return err
+}
+
 const getIdempotencyKey = `-- name: GetIdempotencyKey :one
 SELECT request_hash, response FROM idempotency_keys WHERE scope = $1 AND key = $2
 `
@@ -139,6 +177,22 @@ func (q *Queries) GetOrderItems(ctx context.Context, orderID uuid.UUID) ([]GetOr
 		return nil, err
 	}
 	return items, nil
+}
+
+const getOrderOwner = `-- name: GetOrderOwner :one
+SELECT status, customer_id FROM orders WHERE id = $1
+`
+
+type GetOrderOwnerRow struct {
+	Status     string
+	CustomerID uuid.UUID
+}
+
+func (q *Queries) GetOrderOwner(ctx context.Context, id uuid.UUID) (GetOrderOwnerRow, error) {
+	row := q.db.QueryRow(ctx, getOrderOwner, id)
+	var i GetOrderOwnerRow
+	err := row.Scan(&i.Status, &i.CustomerID)
+	return i, err
 }
 
 const getOrderStatus = `-- name: GetOrderStatus :one
@@ -297,6 +351,36 @@ func (q *Queries) NextPendingPayment(ctx context.Context, arg NextPendingPayment
 		&i.Currency,
 		&i.CreatedAt,
 	)
+	return i, err
+}
+
+const nextPendingVoid = `-- name: NextPendingVoid :one
+SELECT id, updated_at FROM orders
+WHERE void_pending AND updated_at < $1
+  AND (updated_at, id) > ($2::timestamptz, $3::uuid)
+ORDER BY updated_at, id
+LIMIT 1
+FOR UPDATE SKIP LOCKED
+`
+
+type NextPendingVoidParams struct {
+	Before         time.Time
+	AfterUpdatedAt time.Time
+	AfterID        uuid.UUID
+}
+
+type NextPendingVoidRow struct {
+	ID        uuid.UUID
+	UpdatedAt time.Time
+}
+
+// The oldest cancelled order whose payment still needs voiding, changed
+// before @before and after the cursor (@after_updated_at, @after_id), locked
+// for the rest of the transaction; SKIP LOCKED as in NextPendingPayment.
+func (q *Queries) NextPendingVoid(ctx context.Context, arg NextPendingVoidParams) (NextPendingVoidRow, error) {
+	row := q.db.QueryRow(ctx, nextPendingVoid, arg.Before, arg.AfterUpdatedAt, arg.AfterID)
+	var i NextPendingVoidRow
+	err := row.Scan(&i.ID, &i.UpdatedAt)
 	return i, err
 }
 

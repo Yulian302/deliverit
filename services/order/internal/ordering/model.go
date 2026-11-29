@@ -1,6 +1,6 @@
 // Package ordering is Order's order lifecycle: placing an order (with
-// idempotency keys), and reading it back. Payment, cancellation and the
-// outbox come in later tasks.
+// idempotency keys), reading it back, the payment step's transitions, and
+// the customer's cancel.
 //
 // Layers, one file each (enforced by depguard in .golangci.yml):
 //
@@ -52,7 +52,14 @@ var (
 	ErrKeyReused        = errors.New("idempotency key reused with a different request")
 	ErrUnauthenticated  = errors.New("unauthenticated")
 	ErrPermissionDenied = errors.New("permission denied")
+	// ErrNotCancellable: the order is past the point where its customer may
+	// cancel it.
+	ErrNotCancellable = errors.New("order can't be cancelled")
 )
+
+// CustomerCancellable lists the states a customer may cancel an order in
+// (SPEC §5): before the restaurant starts cooking.
+var CustomerCancellable = []Status{StatusPendingPayment, StatusAwaitingRestaurant}
 
 // Line is one requested item: which and how many.
 type Line struct {
@@ -116,6 +123,10 @@ const (
 	ReasonPaymentTimeout  = "payment_timeout"
 )
 
+// ReasonCustomerCancelled is why an order was cancelled
+// (OrderCancelled.reason) when its customer did it.
+const ReasonCustomerCancelled = "customer_cancelled"
+
 // PaymentResult is what the payment step decided for an order: authorized
 // (with Payment's payment ID), or not, with the failure reason.
 type PaymentResult struct {
@@ -130,4 +141,11 @@ type Pending struct {
 	TotalMinor int64
 	Currency   string
 	CreatedAt  time.Time
+}
+
+// VoidPending is a cancelled order whose payment is still to be voided, as
+// the sweep sees it. Since is when it was cancelled.
+type VoidPending struct {
+	ID    uuid.UUID
+	Since time.Time
 }

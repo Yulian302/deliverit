@@ -179,6 +179,61 @@ func (x *OrderFailed) GetReason() string {
 	return ""
 }
 
+// OrderCancelled: envelope type "order.cancelled". The order moved to
+// CANCELLED; its payment is to be voided.
+type OrderCancelled struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	OrderId string                 `protobuf:"bytes,1,opt,name=order_id,json=orderId,proto3" json:"order_id,omitempty"`
+	// Why: "customer_cancelled".
+	Reason        string `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OrderCancelled) Reset() {
+	*x = OrderCancelled{}
+	mi := &file_deliverit_order_v1_events_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OrderCancelled) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OrderCancelled) ProtoMessage() {}
+
+func (x *OrderCancelled) ProtoReflect() protoreflect.Message {
+	mi := &file_deliverit_order_v1_events_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OrderCancelled.ProtoReflect.Descriptor instead.
+func (*OrderCancelled) Descriptor() ([]byte, []int) {
+	return file_deliverit_order_v1_events_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *OrderCancelled) GetOrderId() string {
+	if x != nil {
+		return x.OrderId
+	}
+	return ""
+}
+
+func (x *OrderCancelled) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
 var File_deliverit_order_v1_events_proto protoreflect.FileDescriptor
 
 const file_deliverit_order_v1_events_proto_rawDesc = "" +
@@ -191,6 +246,9 @@ const file_deliverit_order_v1_events_proto_rawDesc = "" +
 	"\n" +
 	"payment_id\x18\x02 \x01(\tR\tpaymentId\"@\n" +
 	"\vOrderFailed\x12\x19\n" +
+	"\border_id\x18\x01 \x01(\tR\aorderId\x12\x16\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\"C\n" +
+	"\x0eOrderCancelled\x12\x19\n" +
 	"\border_id\x18\x01 \x01(\tR\aorderId\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reasonB?Z=github.com/Yulian302/deliverit/gen/deliverit/order/v1;orderv1b\x06proto3"
 
@@ -206,15 +264,16 @@ func file_deliverit_order_v1_events_proto_rawDescGZIP() []byte {
 	return file_deliverit_order_v1_events_proto_rawDescData
 }
 
-var file_deliverit_order_v1_events_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_deliverit_order_v1_events_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_deliverit_order_v1_events_proto_goTypes = []any{
 	(*OrderPlaced)(nil),            // 0: deliverit.order.v1.OrderPlaced
 	(*OrderPaymentAuthorized)(nil), // 1: deliverit.order.v1.OrderPaymentAuthorized
 	(*OrderFailed)(nil),            // 2: deliverit.order.v1.OrderFailed
-	(*Order)(nil),                  // 3: deliverit.order.v1.Order
+	(*OrderCancelled)(nil),         // 3: deliverit.order.v1.OrderCancelled
+	(*Order)(nil),                  // 4: deliverit.order.v1.Order
 }
 var file_deliverit_order_v1_events_proto_depIdxs = []int32{
-	3, // 0: deliverit.order.v1.OrderPlaced.order:type_name -> deliverit.order.v1.Order
+	4, // 0: deliverit.order.v1.OrderPlaced.order:type_name -> deliverit.order.v1.Order
 	1, // [1:1] is the sub-list for method output_type
 	1, // [1:1] is the sub-list for method input_type
 	1, // [1:1] is the sub-list for extension type_name
@@ -234,7 +293,7 @@ func file_deliverit_order_v1_events_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_deliverit_order_v1_events_proto_rawDesc), len(file_deliverit_order_v1_events_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   3,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
