@@ -51,6 +51,7 @@ curl -s -H "Authorization: Bearer $token" http://localhost:8080/v1/auth/me | jq
 | Gateway (public API) | http://localhost:8080 |
 | Order (Connect, for debugging) | http://localhost:8081 |
 | Payment (Connect, for debugging) | http://localhost:8082 |
+| Location (probes only, for now) | http://localhost:8083 |
 | Grafana (traces, logs, metrics) | http://localhost:3000 |
 | Kafka UI | http://localhost:8090 |
 | OTLP gRPC / HTTP (for services run locally) | localhost:4317 / localhost:4318 |
@@ -86,8 +87,8 @@ The first run creates each service's `.env` from its committed `.env.example`. `
 
 | Path | Contents |
 |---|---|
-| [services/](services/) | Deployable services: `gateway` (public HTTP API), `order` (catalog, orders, outbox relay, payment worker) and `payment` (mock payment provider) |
-| [platform/](platform/) | Shared building blocks: config, logging, telemetry, health, HTTP server, RPC, Postgres, Kafka, outbox relay, consumer with inbox |
+| [services/](services/) | Deployable services: `gateway` (public HTTP API), `order` (catalog, orders, outbox relay, payment worker) and `payment` (mock payment provider) and `location` (courier positions) |
+| [platform/](platform/) | Shared building blocks: config, logging, telemetry, health, HTTP server, RPC, Postgres, Redis, Kafka, outbox relay, consumer with inbox |
 | [proto/](proto/) | Protobuf contracts between services |
 | [gen/](gen/) | Code generated from `proto/` (committed; checked by `make gen-check`) |
 | [api/](api/) | OpenAPI description of the public HTTP API |

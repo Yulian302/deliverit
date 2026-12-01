@@ -33,6 +33,8 @@ linters:
               desc: services must not import each other; use the RPC contract in gen/
             - pkg: github.com/Yulian302/deliverit/services/payment
               desc: services must not import each other; use the RPC contract in gen/
+            - pkg: github.com/Yulian302/deliverit/services/location
+              desc: services must not import each other; use the RPC contract in gen/
         order-boundary:
           files:
             - "**/services/order/**"
@@ -41,6 +43,8 @@ linters:
               desc: services must not import each other; use the RPC contract in gen/
             - pkg: github.com/Yulian302/deliverit/services/payment
               desc: services must not import each other; use the RPC contract in gen/
+            - pkg: github.com/Yulian302/deliverit/services/location
+              desc: services must not import each other; use the RPC contract in gen/
         payment-boundary:
           files:
             - "**/services/payment/**"
@@ -48,6 +52,18 @@ linters:
             - pkg: github.com/Yulian302/deliverit/services/gateway
               desc: services must not import each other; use the RPC contract in gen/
             - pkg: github.com/Yulian302/deliverit/services/order
+              desc: services must not import each other; use the RPC contract in gen/
+            - pkg: github.com/Yulian302/deliverit/services/location
+              desc: services must not import each other; use the RPC contract in gen/
+        location-boundary:
+          files:
+            - "**/services/location/**"
+          deny:
+            - pkg: github.com/Yulian302/deliverit/services/gateway
+              desc: services must not import each other; use the RPC contract in gen/
+            - pkg: github.com/Yulian302/deliverit/services/order
+              desc: services must not import each other; use the RPC contract in gen/
+            - pkg: github.com/Yulian302/deliverit/services/payment
               desc: services must not import each other; use the RPC contract in gen/
         # Inside a service: business rules and domain types know nothing about
         # transport or storage (handler → service → store). Only rpc.go may
@@ -67,3 +83,7 @@ linters:
               desc: the service layer must not know about the database; go through the Store interface
             - pkg: database/sql
               desc: the service layer must not know about the database; go through the Store interface
+            - pkg: github.com/redis
+              desc: the service layer must not know about Redis; go through the Store interface
+            - pkg: github.com/twmb/franz-go
+              desc: the service layer must not know about Kafka; that belongs in the transport layer

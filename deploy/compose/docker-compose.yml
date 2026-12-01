@@ -6,7 +6,7 @@
 #
 # Host ports:
 #   8080 gateway (public API)   8081 order (Connect, for debugging)
-#   8082 payment (Connect, for debugging)
+#   8082 payment (Connect, for debugging)    8083 location (probes)
 #   3000 Grafana                4317/4318 OTLP (run services locally against it)
 #   5433 Postgres               6379 Redis    9094 Kafka    8090 Kafka UI
 #
@@ -207,6 +207,39 @@ services:
     ports: ["8082:8082"]
     depends_on:
       payment-migrate: { condition: service_completed_successfully }
+      otel-lgtm: { condition: service_started }
+
+  location-kafka-init:
+    # One-shot: creates Location's Kafka topic (courier.gps, 1h retention),
+    # then exits.
+    build: { context: ../.., args: { SERVICE: location } }
+    image: deliverit/location:dev
+    command: ["kafka-init"]
+    environment:
+      <<: *go-env
+      SERVICE_NAME: location-kafka-init
+      KAFKA_BROKERS: kafka:9092
+    depends_on:
+      kafka: { condition: service_healthy }
+    restart: "no"
+
+  location:
+    <<: *go-service
+    # Same image as location-kafka-init; the second build is a cache hit.
+    build: { context: ../.., args: { SERVICE: location } }
+    image: deliverit/location:dev
+    environment:
+      <<: *go-env
+      SERVICE_NAME: location
+      HTTP_ADDR: :8083
+      REDIS_URL: redis://redis:6379/0
+      KAFKA_BROKERS: kafka:9092
+    ports: ["8083:8083"]
+    depends_on:
+      # Redis going down later is fine: /readyz reports it and each GPS
+      # point is retried until Redis is back.
+      redis: { condition: service_healthy }
+      location-kafka-init: { condition: service_completed_successfully }
       otel-lgtm: { condition: service_started }
 
   gateway:

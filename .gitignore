@@ -9,6 +9,11 @@ PLANNING.md
 # build & test output
 bin/
 coverage.out
+# `go build ./services/<name>` drops the binary in the repo root
+/gateway
+/order
+/payment
+/location
 
 # agent scratch workspace
 .superpowers/
