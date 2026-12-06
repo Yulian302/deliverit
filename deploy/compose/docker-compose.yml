@@ -253,11 +253,16 @@ services:
       ORDER_URL: http://order:8081
       # DEV ONLY — never use this key outside local development.
       JWT_SIGNING_KEY: stuTVhMiUuKy2nRrKElPx91CEugsSu7y1ruqOWqSFcU=
+      KAFKA_BROKERS: kafka:9092
+      # The web app's origin, allowed to open WebSockets.
+      WS_ORIGIN_PATTERNS: localhost:3000
     ports: ["8080:8080"]
     depends_on:
       # Started, not healthy: the Gateway copes with Order being down (503
       # problem+json), so it shouldn't wait for, or be taken down with, Order.
       order: { condition: service_started }
+      # courier.gps must exist before the first point is produced.
+      location-kafka-init: { condition: service_completed_successfully }
       otel-lgtm: { condition: service_started }
 
 volumes:
