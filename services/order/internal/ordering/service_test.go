@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -27,9 +28,12 @@ var (
 type fakeStore struct {
 	calls     int
 	placement ordering.Placement
-	order     ordering.Order
-	replayed  bool
-	err       error
+	// CancelOrder's arguments.
+	cancelID, cancelCustomer uuid.UUID
+	cancelFrom               []ordering.Status
+	order                    ordering.Order
+	replayed                 bool
+	err                      error
 }
 
 func (f *fakeStore) PlaceOrder(_ context.Context, p ordering.Placement) (ordering.Order, bool, error) {
@@ -41,6 +45,12 @@ func (f *fakeStore) PlaceOrder(_ context.Context, p ordering.Placement) (orderin
 func (f *fakeStore) GetOrder(_ context.Context, _ uuid.UUID) (ordering.Order, error) {
 	f.calls++
 	return f.order, f.err
+}
+
+func (f *fakeStore) CancelOrder(_ context.Context, id, customerID uuid.UUID, from []ordering.Status) (ordering.Order, bool, error) {
+	f.calls++
+	f.cancelID, f.cancelCustomer, f.cancelFrom = id, customerID, from
+	return f.order, f.replayed, f.err
 }
 
 func validInput() ordering.PlaceInput {
@@ -157,5 +167,37 @@ func TestGet_Visibility(t *testing.T) {
 				t.Fatalf("err = %v; want ErrNotFound", err)
 			}
 		})
+	}
+}
+
+func TestCancel_OnlyCustomers(t *testing.T) {
+	for _, role := range []identity.Role{identity.RoleRestaurant, identity.RoleCourier, identity.RoleOps} {
+		store := &fakeStore{}
+		_, _, err := newService(store).Cancel(context.Background(), identity.Identity{UserID: uuid.NewString(), Role: role}, uuid.New())
+		if !errors.Is(err, ordering.ErrPermissionDenied) || store.calls != 0 {
+			t.Errorf("%s: err = %v, store calls = %d; want ErrPermissionDenied, 0", role, err, store.calls)
+		}
+	}
+}
+
+func TestCancel_AsksStoreForCallersOrderInCancellableStates(t *testing.T) {
+	store := &fakeStore{order: ordering.Order{Status: ordering.StatusCancelled}, replayed: true}
+	id := uuid.New()
+	o, replayed, err := newService(store).Cancel(context.Background(), olena, id)
+	if err != nil || o.Status != ordering.StatusCancelled || !replayed {
+		t.Fatalf("Cancel = %v, %v, %v; want the store's answer", o.Status, replayed, err)
+	}
+	want := []ordering.Status{ordering.StatusPendingPayment, ordering.StatusAwaitingRestaurant}
+	if store.cancelID != id || store.cancelCustomer != olenaID || !slices.Equal(store.cancelFrom, want) {
+		t.Errorf("store got (%s, %s, %v); want (%s, %s, %v)", store.cancelID, store.cancelCustomer, store.cancelFrom, id, olenaID, want)
+	}
+}
+
+func TestCancel_PassesStoreErrors(t *testing.T) {
+	for _, want := range []error{ordering.ErrNotFound, ordering.ErrNotCancellable} {
+		_, _, err := newService(&fakeStore{err: want}).Cancel(context.Background(), olena, uuid.New())
+		if !errors.Is(err, want) {
+			t.Errorf("err = %v; want %v", err, want)
+		}
 	}
 }

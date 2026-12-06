@@ -89,22 +89,32 @@ func (i *Issuer) Issue(u User) (token string, expiresAt time.Time, err error) {
 // Verify checks the signature, algorithm, issuer, audience and expiry, then
 // returns who the token is for. Every failure wraps ErrInvalidToken.
 func (i *Issuer) Verify(token string) (identity.Identity, error) {
+	id, _, err := i.VerifyUntil(token)
+	return id, err
+}
+
+// VerifyUntil is Verify that also returns when the token expires. A
+// long-lived connection (a WebSocket) uses it to end the session when the
+// token does, instead of outliving it.
+func (i *Issuer) VerifyUntil(token string) (identity.Identity, time.Time, error) {
 	var c claims
 	_, err := i.parser.ParseWithClaims(token, &c, func(*jwt.Token) (any, error) {
 		return i.key.Public(), nil
 	})
 	if err != nil {
-		return identity.Identity{}, fmt.Errorf("%w: %w", ErrInvalidToken, err)
+		return identity.Identity{}, time.Time{}, fmt.Errorf("%w: %w", ErrInvalidToken, err)
 	}
 	if c.Subject == "" {
-		return identity.Identity{}, fmt.Errorf("%w: no subject", ErrInvalidToken)
+		return identity.Identity{}, time.Time{}, fmt.Errorf("%w: no subject", ErrInvalidToken)
 	}
 	role, err := identity.ParseRole(c.Role)
 	if err != nil {
-		return identity.Identity{}, fmt.Errorf("%w: %w", ErrInvalidToken, err)
+		return identity.Identity{}, time.Time{}, fmt.Errorf("%w: %w", ErrInvalidToken, err)
 	}
 	if role == identity.RoleRestaurant && c.RestaurantID == "" {
-		return identity.Identity{}, fmt.Errorf("%w: restaurant role without rid", ErrInvalidToken)
+		return identity.Identity{}, time.Time{}, fmt.Errorf("%w: restaurant role without rid", ErrInvalidToken)
 	}
-	return identity.Identity{UserID: c.Subject, Role: role, RestaurantID: c.RestaurantID}, nil
+	// WithExpirationRequired in the parser guarantees ExpiresAt is set.
+	id := identity.Identity{UserID: c.Subject, Role: role, RestaurantID: c.RestaurantID}
+	return id, c.ExpiresAt.Time, nil
 }

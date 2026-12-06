@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+// Raw courier GPS points on the Kafka topic courier.gps (SPEC §7.5).
+// Produced by the Gateway from the courier's WebSocket, consumed by Location
+// (group "location"). Record key = courier_id, so one courier's points stay
+// in order on one partition.
+//
+// Unlike the event topics, a record's value is a bare GpsPoint, not an
+// events.v1.Envelope: a sensor stream has no aggregate version and no event
+// ID; seq is what orders and deduplicates it.
+//
+// Compatibility rules (checked by `buf breaking`): never reuse or renumber a
+// field, never change a field's type; add new fields with new numbers.
+package deliverit.location.v1;
+
+option go_package = "github.com/Yulian302/deliverit/gen/deliverit/location/v1;locationv1";
+
+import "google/protobuf/timestamp.proto";
+
+message GpsPoint {
+  // UUID of the courier; equals the record key.
+  string courier_id = 1;
+  // Degrees. Latitude within ±85.05112878 (what Redis GEO accepts).
+  double lat = 2;
+  double lng = 3;
+  // Per-courier sequence number, increasing with every point the device
+  // sends, 1 ≤ seq ≤ 2^53. A point with seq ≤ the last one stored is stale
+  // (late or duplicate) and dropped: last-write-wins on seq, not on arrival.
+  int64 seq = 4;
+  // When the device took the reading (device clock).
+  google.protobuf.Timestamp ts = 5;
+}

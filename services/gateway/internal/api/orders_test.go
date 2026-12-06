@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -32,6 +33,11 @@ func (f *fakeOrder) PlaceOrder(_ context.Context, req *orderv1.PlaceOrderRequest
 func (f *fakeOrder) GetOrder(_ context.Context, req *orderv1.GetOrderRequest) (*orderv1.GetOrderResponse, error) {
 	f.gotGet = req
 	return f.order, f.err
+}
+
+func (f *fakeOrder) CancelOrder(_ context.Context, req *orderv1.CancelOrderRequest) (*orderv1.CancelOrderResponse, error) {
+	f.gotCancel = req
+	return f.cancel, f.err
 }
 
 const (
@@ -207,5 +213,84 @@ func TestGetOrder_NotFound(t *testing.T) {
 	f := &fakeOrder{err: connect.NewError(connect.CodeNotFound, nil)}
 	if rec := getOrder(f, orderID); rec.Code != http.StatusNotFound || decodeProblemCode(t, rec) != api.CodeNotFound {
 		t.Fatalf("status %d; want 404 not_found", rec.Code)
+	}
+}
+
+// --- cancel ---
+
+func cancelOrder(f *fakeOrder, id, key string) *httptest.ResponseRecorder {
+	mux := http.NewServeMux()
+	mux.Handle("POST /v1/orders/{id}/cancel", api.NewCancelOrderHandler(f, discard))
+	req := httptest.NewRequest(http.MethodPost, "/v1/orders/"+id+"/cancel", nil)
+	if key != "" {
+		req.Header.Set("Idempotency-Key", key)
+	}
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	return rec
+}
+
+func cancelledOrder() *orderv1.Order {
+	o := sampleOrder()
+	o.Status, o.Version = orderv1.OrderStatus_ORDER_STATUS_CANCELLED, 2
+	return o
+}
+
+func TestCancelOrder_OK(t *testing.T) {
+	f := &fakeOrder{cancel: &orderv1.CancelOrderResponse{Order: cancelledOrder()}}
+	rec := cancelOrder(f, orderID, "cancel-1")
+	if rec.Code != http.StatusOK || f.gotCancel.GetOrderId() != orderID {
+		t.Fatalf("status %d, body %s", rec.Code, rec.Body)
+	}
+	if rec.Header().Get("Idempotent-Replayed") != "" {
+		t.Error("first cancel marked as replayed")
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["id"] != orderID || out["status"] != "CANCELLED" || out["version"] != float64(2) {
+		t.Errorf("body = %s", rec.Body)
+	}
+}
+
+func TestCancelOrder_ReplayIsMarked(t *testing.T) {
+	f := &fakeOrder{cancel: &orderv1.CancelOrderResponse{Order: cancelledOrder(), Replayed: true}}
+	if rec := cancelOrder(f, orderID, "cancel-1"); rec.Code != http.StatusOK || rec.Header().Get("Idempotent-Replayed") != "true" {
+		t.Fatalf("status %d, Idempotent-Replayed %q", rec.Code, rec.Header().Get("Idempotent-Replayed"))
+	}
+}
+
+func TestCancelOrder_RequiresKey(t *testing.T) {
+	for _, key := range []string{"", "a b"} {
+		f := &fakeOrder{}
+		rec := cancelOrder(f, orderID, key)
+		if rec.Code != http.StatusBadRequest || decodeProblemCode(t, rec) != api.CodeInvalidArgument || f.gotCancel != nil {
+			t.Errorf("key %q: status %d, Order called %v; want 400 without calling Order", key, rec.Code, f.gotCancel != nil)
+		}
+	}
+}
+
+func TestCancelOrder_Errors(t *testing.T) {
+	cases := map[string]struct {
+		code   connect.Code
+		status int
+		want   string
+	}{
+		"not found":       {connect.CodeNotFound, http.StatusNotFound, api.CodeNotFound},
+		"not cancellable": {connect.CodeFailedPrecondition, http.StatusConflict, api.CodeOrderNotCancellable},
+		"order down":      {connect.CodeUnavailable, http.StatusServiceUnavailable, api.CodeUpstreamUnavailable},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeOrder{err: connect.NewError(tc.code, errors.New("the order is DELIVERED"))}
+			rec := cancelOrder(f, orderID, "cancel-1")
+			if rec.Code != tc.status || decodeProblemCode(t, rec) != tc.want {
+				t.Fatalf("status %d, body %s; want %d %s", rec.Code, rec.Body, tc.status, tc.want)
+			}
+			if tc.code == connect.CodeFailedPrecondition && !strings.Contains(rec.Body.String(), "DELIVERED") {
+				t.Errorf("body = %s; want the order's status in the detail", rec.Body)
+			}
+		})
 	}
 }

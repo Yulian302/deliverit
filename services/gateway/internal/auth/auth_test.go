@@ -222,3 +222,24 @@ func TestDemoUsers(t *testing.T) {
 		t.Error("FindUser found an unknown id")
 	}
 }
+
+func TestVerifyUntil_ReturnsExpiry(t *testing.T) {
+	iss := auth.NewIssuer(newKey(t), time.Hour, at(t0))
+	tok, exp, err := iss.Issue(mustUser(t, olena))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, until, err := iss.VerifyUntil(tok)
+	if err != nil {
+		t.Fatalf("VerifyUntil: %v", err)
+	}
+	if id.UserID != olena {
+		t.Errorf("UserID = %q, want %q", id.UserID, olena)
+	}
+	if !until.Equal(t0.Add(time.Hour)) || !until.Equal(exp) {
+		t.Errorf("expiry = %s, want %s (as Issue returned)", until, t0.Add(time.Hour))
+	}
+	if _, _, err := iss.VerifyUntil("garbage"); !errors.Is(err, auth.ErrInvalidToken) {
+		t.Errorf("garbage token: err = %v, want ErrInvalidToken", err)
+	}
+}

@@ -32,6 +32,15 @@ service OrderService {
   // restaurant, or ops. Errors: NOT_FOUND (missing, or not visible to the
   // caller: the two are indistinguishable on purpose), UNAUTHENTICATED.
   rpc GetOrder(GetOrderRequest) returns (GetOrderResponse);
+
+  // CancelOrder cancels an order for its customer, while it is
+  // PENDING_PAYMENT or AWAITING_RESTAURANT. The order's payment is voided
+  // afterwards, asynchronously. Idempotent: cancelling a CANCELLED order
+  // returns it with replayed = true and changes nothing.
+  // Errors: NOT_FOUND (missing, or not the caller's), FAILED_PRECONDITION
+  // (the order is in a state that can't be cancelled), UNAUTHENTICATED,
+  // PERMISSION_DENIED (not a customer).
+  rpc CancelOrder(CancelOrderRequest) returns (CancelOrderResponse);
 }
 
 message ListRestaurantsRequest {
@@ -125,6 +134,18 @@ message GetOrderRequest {
 
 message GetOrderResponse {
   Order order = 1;
+}
+
+message CancelOrderRequest {
+  // UUID.
+  string order_id = 1;
+}
+
+message CancelOrderResponse {
+  // The order as it is now (CANCELLED).
+  Order order = 1;
+  // True when the order was already cancelled before this request.
+  bool replayed = 2;
 }
 
 // OrderStatus follows the order state machine in docs/SPEC.md §5.

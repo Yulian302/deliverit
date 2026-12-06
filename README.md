@@ -4,7 +4,7 @@
 
 DeliverIt is a food-delivery platform written in Go. Customers order from restaurants, restaurants prepare the food, and the system sends a nearby courier, with live tracking on a map. It's a learning and portfolio project about production-grade distributed systems: idempotency, a transactional outbox, event-driven services, geo-matching and observability. Understanding every part matters more than adding features.
 
-**Status:** slice 1 of 8, the walking skeleton. A request goes through the Gateway to the Order service and into Postgres, and the whole path appears as one trace in Grafana. CI runs lint, tests, generated-code drift checks, a vulnerability scan and an end-to-end smoke test.
+**Status:** slices 1 and 2 of 8 are done. Customers can place an order (idempotently), and it gets paid asynchronously: the Order service publishes events through a transactional outbox to Kafka, and its payment worker calls a mock payment provider behind retries and a circuit breaker. A sweep reconciles payments whose outcome is unknown, and a cancelled order always has its payment voided. One request can be followed as a single trace from the Gateway, through Kafka, to the Payment service. CI runs lint, tests, generated-code drift checks, a vulnerability scan and an end-to-end smoke test.
 
 ![One request traced from gateway to order to Postgres](docs/img/slice1-trace.png)
 
@@ -23,7 +23,9 @@ make down    # stop the stack (Postgres data is kept)
 make clean   # stop the stack and delete its data (fresh database next `make up`)
 ```
 
-`make smoke` checks that a search returns the 10 seeded restaurants nearest first, that bad input gets a `400 application/problem+json` response, and that the request shows up in Tempo as one trace (gateway → order → postgres) with its logs in Loki. It finishes by printing the trace ID so you can open it in Grafana.
+> **Upgrading an existing stack:** each service's database and role are created by [postgres-init.sql](deploy/compose/postgres-init.sql), which Postgres runs only when its volume is new. When a service is added (Payment, for example), run `make clean` once before `make up`.
+
+`make smoke` checks that a search returns the 10 seeded restaurants nearest first and that bad input gets a `400 application/problem+json` response. It places an order with 10 racing duplicate requests (one order, one event), waits for it to be paid, cancels it and checks that its payment was voided. It also checks that the requests show up in Tempo as whole traces (gateway → order → Kafka → payment) with their logs in Loki. It finishes by printing a trace ID so you can open it in Grafana.
 
 Try the API yourself:
 
@@ -48,6 +50,8 @@ curl -s -H "Authorization: Bearer $token" http://localhost:8080/v1/auth/me | jq
 |---|---|
 | Gateway (public API) | http://localhost:8080 |
 | Order (Connect, for debugging) | http://localhost:8081 |
+| Payment (Connect, for debugging) | http://localhost:8082 |
+| Location (probes only, for now) | http://localhost:8083 |
 | Grafana (traces, logs, metrics) | http://localhost:3000 |
 | Kafka UI | http://localhost:8090 |
 | OTLP gRPC / HTTP (for services run locally) | localhost:4317 / localhost:4318 |
@@ -83,8 +87,8 @@ The first run creates each service's `.env` from its committed `.env.example`. `
 
 | Path | Contents |
 |---|---|
-| [services/](services/) | Deployable services: `gateway` (public HTTP API) and `order` (restaurant catalog; placing orders arrives in slice 2) |
-| [platform/](platform/) | Shared building blocks: config, logging, telemetry, health, HTTP server, RPC, Postgres |
+| [services/](services/) | Deployable services: `gateway` (public HTTP API), `order` (catalog, orders, outbox relay, payment worker) and `payment` (mock payment provider) and `location` (courier positions) |
+| [platform/](platform/) | Shared building blocks: config, logging, telemetry, health, HTTP server, RPC, Postgres, Redis, Kafka, outbox relay, consumer with inbox |
 | [proto/](proto/) | Protobuf contracts between services |
 | [gen/](gen/) | Code generated from `proto/` (committed; checked by `make gen-check`) |
 | [api/](api/) | OpenAPI description of the public HTTP API |
@@ -100,8 +104,8 @@ The MVP is built in thin vertical slices. Each one runs end to end before the ne
 | # | Slice | Status |
 |---|---|---|
 | 1 | Walking skeleton | ✅ Done |
-| 2 | Place order + payment: idempotency keys, outbox → Kafka, async payment, circuit breaker | Next |
-| 3 | Courier location: GPS ingest, Redis GEO, live fan-out | Planned |
+| 2 | Place order + payment: idempotency keys, outbox → Kafka, async payment, circuit breaker | ✅ Done |
+| 3 | Courier location: GPS ingest, Redis GEO, live fan-out | Next |
 | 4 | Simulator + ops map | Planned |
 | 5 | Dispatch: offers with expiry, atomic accept, leader lease | Planned |
 | 6 | Web app: customer, restaurant and courier views | Planned |
@@ -116,11 +120,83 @@ One real request runs through every layer, can be followed as a single trace, an
 
 - **Shared platform ([platform/](platform/)):** environment config validated at startup, structured JSON logging with trace IDs, OpenTelemetry traces/metrics/logs over OTLP, `/livez` and `/readyz` probes, an HTTP server with request-ID and tracing middleware, graceful shutdown, a Postgres pool with migrations and readiness checks, and shared Connect RPC plumbing.
 - **Order service:** owns the restaurant catalog. Migrations (table, location index, seed data), sqlc-generated queries, the `ListRestaurants` RPC, and a `migrate` subcommand.
-- **Gateway:** the public HTTP API, described in [api/openapi.yaml](api/openapi.yaml). Errors are `application/problem+json`, so bad input is a 400, never a 500.
+- **Gateway:** the public HTTP API, described in [api/openapi.yaml](api/openapi.yaml). Couriers stream GPS over the WebSocket `/ws/courier`, described in [api/websocket.md](api/websocket.md). Errors are `application/problem+json`, so bad input is a 400, never a 500.
 - **Contract:** the RPC is defined in protobuf ([proto/](proto/)), and Go code is generated from it with buf into [gen/](gen/).
 - **Local stack:** Docker Compose with Postgres, Redis, Kafka, Kafka UI and Grafana (Tempo, Loki, Prometheus), plus both services and a one-off migration job. Every image is pinned to an exact version. `make smoke` checks the search, the 400 case, the full trace in Tempo and the logs in Loki.
 - **CI:** golangci-lint, buf lint and buf breaking (catches incompatible proto changes), unit tests, integration tests against a real Postgres, a check that generated code is up to date, govulncheck, and the end-to-end smoke test. It runs once per push: branches without a PR get their own run, and a branch with an open PR is covered by the PR's run.
 
+### Slice 2: place order + payment
+
+A customer places an order and it gets paid without the request waiting for the payment, and nothing is lost or done twice along the way, whatever fails.
+
+- **Auth:** demo login issues an EdDSA-signed JWT; the Gateway checks it and passes the caller to Order, which checks ownership.
+- **Idempotent ordering:** `POST /v1/orders` requires an `Idempotency-Key`. Racing duplicates wait on one database row and all get the same order back. Reusing a key for a different request is a 422.
+- **Transactional outbox:** every state change writes its event in the same transaction. A relay (one active instance, by advisory lock) publishes it to Kafka, keyed by order ID.
+- **Consumer platform:** one goroutine per partition, retries with backoff, then a dead-letter topic. An inbox table skips duplicate events, and per-order version checks catch gaps.
+- **Payment service:** a mock payment provider, idempotent per order ID, with settings that make it slow, failing, declining or timing out after it has already charged.
+- **Payment step:** Order's worker authorizes each new order, with retries and a circuit breaker. An unknown outcome is never treated as failure: a sweep asks Payment what happened and finishes the job.
+- **Cancel:** `POST /v1/orders/{id}/cancel` before the restaurant accepts. The payment is always voided afterwards, even if Payment was down at the time.
+
+#### Demos
+
+Start the stack (`make up`), log in as a customer, and define a helper:
+
+```bash
+token=$(curl -s -H 'Content-Type: application/json' \
+  -d '{"userId":"0193a1b1-0000-7000-8000-0000000000c1"}' \
+  http://localhost:8080/v1/auth/demo-login | jq -r .token)
+order() { # $1 = Idempotency-Key; prints the order
+  curl -s -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -H "Idempotency-Key: $1" \
+    -d '{"restaurantId":"0193a1b0-0000-7000-8000-000000000001",
+         "items":[{"menuItemId":"0193a1b2-0000-7000-8000-000000000101","quantity":2}],
+         "delivery":{"lat":50.4501,"lng":30.5234,"address":"Khreshchatyk 22"}}' \
+    http://localhost:8080/v1/orders
+}
+status() { curl -s -H "Authorization: Bearer $token" http://localhost:8080/v1/orders/$1 | jq -r .status; }
+```
+
+**1. Place an order and follow it.** The response is `202 PENDING_PAYMENT`; a moment later the order is paid.
+
+```bash
+id=$(order "demo-$RANDOM" | jq -r .id); status $id   # PENDING_PAYMENT
+sleep 2; status $id                                   # AWAITING_RESTAURANT
+```
+
+In Grafana (http://localhost:3000 → Explore → Tempo), search for the trace of `POST /v1/orders`: it runs from the Gateway through Order and Postgres, into Kafka, and on through the payment worker to the Payment service. The events are in Kafka UI (http://localhost:8090), topic `orders.events`.
+
+**2. Retries never make a second order.** Send the same request 10 times at once with one key:
+
+```bash
+key="dup-$RANDOM"; for i in $(seq 10); do order $key & done | jq -r .id | sort | uniq -c   # 10 × one ID
+```
+
+**3. Payment failing.** Make every authorization fail, then place a few orders:
+
+```bash
+PSP_FAIL_RATE=1 docker compose -f deploy/compose/docker-compose.yml up -d payment   # or: docker compose … stop payment
+for i in 1 2 3; do order "down-$RANDOM" | jq -r .id; done
+make logs svc=order   # "payment outcome unknown", then the breaker opens: calls fail at once
+```
+
+The orders stay `PENDING_PAYMENT`: an unknown outcome isn't a failure, and the Gateway keeps accepting orders. Restore Payment (`docker compose -f deploy/compose/docker-compose.yml up -d payment`, without the variable). Within about a minute the sweep finds them, asks Payment, authorizes them, and they move to `AWAITING_RESTAURANT`. To see the harder case, use `PSP_TIMEOUT_RATE=1`: Payment authorizes and then never answers. The sweep finds the authorization with `GetPayment` and never charges twice. Orders still unpaid after 5 minutes are voided, then `FAILED`.
+
+**4. Cancel, and the payment is voided.**
+
+```bash
+cancel() { curl -s -X POST -H "Authorization: Bearer $token" -H "Idempotency-Key: c-$1" http://localhost:8080/v1/orders/$1/cancel; }
+id=$(order "demo-$RANDOM" | jq -r .id); sleep 2
+cancel $id | jq -r .status    # CANCELLED (again: same answer, Idempotent-Replayed: true)
+sleep 2                       # the void follows asynchronously: outbox → Kafka → worker → Payment
+curl -s -H 'Content-Type: application/json' -d "{\"orderId\":\"$id\"}" \
+  http://localhost:8082/deliverit.payment.v1.PaymentService/GetPayment | jq -r .payment.status   # PAYMENT_STATUS_VOIDED
+```
+
+Now cancel with Payment stopped (`docker compose … stop payment`): the cancel still answers `CANCELLED` at once. Start Payment again, and within a minute the sweep voids the payment (`void sweep voided payment of cancelled order` in the logs). Cancelling a delivered or failed order is a `409 order_not_cancellable`.
+
+How it all fits together, as diagrams: [docs/architecture/](docs/architecture/README.md).
+
 ## Design
 
 [docs/SPEC.md](docs/SPEC.md) is the full MVP design: services, events, state machines, failure handling, and the acceptance criteria each slice works toward.
+
+[docs/architecture/](docs/architecture/README.md) shows what is built so far, as diagrams: the containers and the layers inside each service, sequence diagrams of placing and paying for an order, the databases and state machines, and UML class diagrams of the platform packages.

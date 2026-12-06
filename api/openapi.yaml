@@ -180,6 +180,48 @@ paths:
             application/problem+json:
               schema: { $ref: "#/components/schemas/Problem" }
 
+  /v1/orders/{id}/cancel:
+    post:
+      operationId: cancelOrder
+      summary: Cancel your order (customers), before the restaurant accepts it
+      description: |
+        Allowed while the order is PENDING_PAYMENT or AWAITING_RESTAURANT.
+        The order becomes CANCELLED at once; its payment is voided
+        afterwards, asynchronously, even if the payment service is down at
+        the time. Idempotent by nature: cancelling a cancelled order returns
+        it again (200, `Idempotent-Replayed: true`) and changes nothing.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: |
+            Required like on every unsafe call, 1-64 chars of `A-Z a-z 0-9 _ -`.
+            The order's state already makes repeats safe, so it isn't stored.
+          schema: { type: string, pattern: '^[A-Za-z0-9_-]{1,64}$' }
+      responses:
+        "200":
+          description: The order, now CANCELLED.
+          headers:
+            Idempotent-Replayed: { description: '"true" when the order was already cancelled', schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404":
+          description: "No such order, or not yours. code: not_found"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+        "409":
+          description: "The order is past the point where it can be cancelled (the detail names its status). code: order_not_cancellable"
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/Problem" }
+
   /v1/restaurants:
     get:
       operationId: listRestaurants

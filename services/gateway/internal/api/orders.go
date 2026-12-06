@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"connectrpc.com/connect"
+
 	orderv1 "github.com/Yulian302/deliverit/gen/deliverit/order/v1"
 	"github.com/Yulian302/deliverit/gen/deliverit/order/v1/orderv1connect"
 )
@@ -77,6 +79,34 @@ func NewGetOrderHandler(order orderv1connect.OrderServiceClient, log *slog.Logge
 		if err != nil {
 			writeUpstreamError(w, r, log, err)
 			return
+		}
+		writeJSON(w, http.StatusOK, orderFromProto(resp.GetOrder()))
+	})
+}
+
+// NewCancelOrderHandler serves POST /v1/orders/{id}/cancel. Mount it behind
+// RequireRole(customer). The Idempotency-Key header is required, as on every
+// unsafe call, but not stored: the order's state makes repeats safe (an
+// already cancelled order comes back with Idempotent-Replayed: true).
+func NewCancelOrderHandler(order orderv1connect.OrderServiceClient, log *slog.Logger) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !idempotencyKeyPattern.MatchString(r.Header.Get("Idempotency-Key")) {
+			WriteProblem(w, http.StatusBadRequest, CodeInvalidArgument,
+				"Idempotency-Key header is required: 1-64 characters of A-Z, a-z, 0-9, _ or -")
+			return
+		}
+		resp, err := order.CancelOrder(r.Context(), &orderv1.CancelOrderRequest{OrderId: r.PathValue("id")})
+		if connect.CodeOf(err) == connect.CodeFailedPrecondition {
+			// Order's message names only the order's status: safe to show.
+			WriteProblem(w, http.StatusConflict, CodeOrderNotCancellable, upstreamMessage(err))
+			return
+		}
+		if err != nil {
+			writeUpstreamError(w, r, log, err)
+			return
+		}
+		if resp.GetReplayed() {
+			w.Header().Set("Idempotent-Replayed", "true")
 		}
 		writeJSON(w, http.StatusOK, orderFromProto(resp.GetOrder()))
 	})

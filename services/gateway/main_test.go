@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/coder/websocket"
 
 	orderv1 "github.com/Yulian302/deliverit/gen/deliverit/order/v1"
 	"github.com/Yulian302/deliverit/gen/deliverit/order/v1/orderv1connect"
@@ -53,6 +56,10 @@ func startGateway(t *testing.T, orderURL string) (string, context.CancelFunc, <-
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "") // no collector in unit tests
 	t.Setenv("ORDER_URL", orderURL)
 	t.Setenv("JWT_SIGNING_KEY", testSigningKey)
+	// Never dialled unless a courier streams GPS: the producer is lazy.
+	if os.Getenv("KAFKA_BROKERS") == "" {
+		t.Setenv("KAFKA_BROKERS", "127.0.0.1:1")
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -129,10 +136,14 @@ func TestGateway_InvalidConfigFails(t *testing.T) {
 		"no ORDER_URL":          {"SERVICE_NAME": "gateway", "ORDER_URL": "", "JWT_SIGNING_KEY": testSigningKey},
 		"no JWT_SIGNING_KEY":    {"SERVICE_NAME": "gateway", "ORDER_URL": "http://order:8081", "JWT_SIGNING_KEY": ""},
 		"short JWT_SIGNING_KEY": {"SERVICE_NAME": "gateway", "ORDER_URL": "http://order:8081", "JWT_SIGNING_KEY": "c2hvcnQ="},
+		"no KAFKA_BROKERS":      {"SERVICE_NAME": "gateway", "ORDER_URL": "http://order:8081", "JWT_SIGNING_KEY": testSigningKey, "KAFKA_BROKERS": ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			for k, v := range env {
 				t.Setenv(k, v)
+			}
+			if _, ok := env["KAFKA_BROKERS"]; !ok {
+				t.Setenv("KAFKA_BROKERS", "127.0.0.1:1")
 			}
 			t.Setenv("HTTP_ADDR", freeAddr(t))
 			// If the config were wrongly accepted, start would serve until
@@ -145,6 +156,9 @@ func TestGateway_InvalidConfigFails(t *testing.T) {
 			}
 			if strings.Contains(name, "JWT_SIGNING_KEY") && !strings.Contains(err.Error(), "JWT_SIGNING_KEY") {
 				t.Fatalf("err = %v; want it to name JWT_SIGNING_KEY", err)
+			}
+			if strings.Contains(name, "KAFKA_BROKERS") && !strings.Contains(err.Error(), "KAFKA_BROKERS") {
+				t.Fatalf("err = %v; want it to name KAFKA_BROKERS", err)
 			}
 		})
 	}
@@ -430,5 +444,87 @@ func TestGateway_MenuIsPublic(t *testing.T) {
 	}
 	if calls, _, ok := caller.last(); calls != 1 || ok {
 		t.Fatalf("Order saw calls=%d identity=%v; want 1 anonymous call", calls, ok)
+	}
+}
+
+// dialCourier opens /ws/courier on the running Gateway as userID.
+func dialCourier(t *testing.T, url, userID string) *websocket.Conn {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(url, "http")+"/ws/courier",
+		&websocket.DialOptions{Subprotocols: []string{"bearer", login(t, url, userID)}})
+	if err != nil {
+		t.Fatalf("dial /ws/courier: %v", err)
+	}
+	t.Cleanup(func() { _ = c.CloseNow() })
+	return c
+}
+
+func gpsMessage(seq int) []byte {
+	return []byte(`{"lat":50.45,"lng":30.52,"seq":` + strconv.Itoa(seq) + `,"ts":"` + time.Now().UTC().Format(time.RFC3339) + `"}`)
+}
+
+// Through the real middleware chain: the upgrade works (hijack through
+// AccessLog and otelhttp), the socket outlives the 5s request Deadline, and
+// shutdown closes it with 1012 "reconnect".
+func TestGateway_CourierSocketOutlivesDeadlineAndClosesOnShutdown(t *testing.T) {
+	if testing.Short() {
+		t.Skip("takes 6s")
+	}
+	url, stop, done := startGateway(t, "http://"+freeAddr(t))
+	c := dialCourier(t, url, courier)
+
+	// Reading answers the server's pings and catches its close frame.
+	closed := make(chan websocket.StatusCode, 1)
+	go func() {
+		for {
+			if _, _, err := c.Read(context.Background()); err != nil {
+				closed <- websocket.CloseStatus(err)
+				return
+			}
+		}
+	}()
+
+	deadline := time.Now().Add(requestDeadline + time.Second)
+	for seq := 1; time.Now().Before(deadline); seq++ {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		err := c.Write(ctx, websocket.MessageText, gpsMessage(seq))
+		cancel()
+		if err != nil {
+			t.Fatalf("write after %s: %v", time.Until(deadline), err)
+		}
+		select {
+		case code := <-closed:
+			t.Fatalf("socket closed (%v) before outliving the request deadline", code)
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+
+	stop() // what SIGTERM does
+	select {
+	case code := <-closed:
+		if code != websocket.StatusServiceRestart {
+			t.Errorf("close code = %v, want 1012", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("socket not closed on shutdown")
+	}
+	if err := waitReturn(t, done); err != nil {
+		t.Fatalf("start returned %v after shutdown, want nil", err)
+	}
+}
+
+func TestGateway_CourierSocketRefusesCustomer(t *testing.T) {
+	url, _, _ := startGateway(t, "http://"+freeAddr(t))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, resp, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(url, "http")+"/ws/courier",
+		&websocket.DialOptions{Subprotocols: []string{"bearer", login(t, url, olena)}})
+	if err == nil {
+		t.Fatal("customer opened /ws/courier")
+	}
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("response = %v, want 403", resp)
 	}
 }

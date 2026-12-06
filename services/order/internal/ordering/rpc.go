@@ -66,6 +66,23 @@ func (h *Handler) GetOrder(ctx context.Context, req *orderv1.GetOrderRequest) (*
 	return &orderv1.GetOrderResponse{Order: orderToProto(o)}, nil
 }
 
+// CancelOrder implements orderv1connect.OrderServiceHandler.
+func (h *Handler) CancelOrder(ctx context.Context, req *orderv1.CancelOrderRequest) (*orderv1.CancelOrderResponse, error) {
+	caller, ok := identity.FromContext(ctx)
+	if !ok {
+		return nil, h.toConnectError(ctx, ErrUnauthenticated)
+	}
+	id, err := uuid.Parse(req.GetOrderId())
+	if err != nil {
+		return nil, h.toConnectError(ctx, ErrNotFound)
+	}
+	o, replayed, err := h.svc.Cancel(ctx, caller, id)
+	if err != nil {
+		return nil, h.toConnectError(ctx, err)
+	}
+	return &orderv1.CancelOrderResponse{Order: orderToProto(o), Replayed: replayed}, nil
+}
+
 func placeInputFromProto(req *orderv1.PlaceOrderRequest) (PlaceInput, error) {
 	restaurantID, err := uuid.Parse(req.GetRestaurantId())
 	if err != nil {
@@ -138,6 +155,9 @@ func (h *Handler) toConnectError(ctx context.Context, err error) error {
 		return connect.NewError(connect.CodeNotFound, errors.New("order not found"))
 	case errors.Is(err, ErrKeyReused):
 		return connect.NewError(connect.CodeAlreadyExists, ErrKeyReused)
+	case errors.Is(err, ErrNotCancellable):
+		// Safe to show: it names only the order's status.
+		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, ErrUnauthenticated):
 		return connect.NewError(connect.CodeUnauthenticated, errors.New("no caller identity"))
 	case errors.Is(err, ErrPermissionDenied):

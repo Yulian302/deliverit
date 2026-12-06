@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -132,5 +133,46 @@ func TestRPC_PlaceOrder_MapsOrder(t *testing.T) {
 	in := store.placement.Input
 	if in.IdempotencyKey != "order-1" || len(in.Lines) != 2 || in.Lines[0].MenuItemID != chickenKyi || in.Lines[0].Quantity != 2 || in.Delivery.Address != "Khreshchatyk 1, flat 5" {
 		t.Errorf("service got %+v", in)
+	}
+}
+
+func TestRPC_CancelOrder(t *testing.T) {
+	courier := identity.Identity{UserID: uuid.NewString(), Role: identity.RoleCourier}
+	notCancellable := fmt.Errorf("%w: the order is DELIVERED", ordering.ErrNotCancellable)
+	cases := map[string]struct {
+		ctx   context.Context
+		store *fakeStore
+		id    string
+		want  connect.Code
+	}{
+		"no identity":     {context.Background(), &fakeStore{}, uuid.NewString(), connect.CodeUnauthenticated},
+		"courier":         {as(courier), &fakeStore{}, uuid.NewString(), connect.CodePermissionDenied},
+		"malformed id":    {as(olena), &fakeStore{}, "x", connect.CodeNotFound},
+		"not found":       {as(olena), &fakeStore{err: ordering.ErrNotFound}, uuid.NewString(), connect.CodeNotFound},
+		"not cancellable": {as(olena), &fakeStore{err: notCancellable}, uuid.NewString(), connect.CodeFailedPrecondition},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			client, _ := rpcClient(t, tc.store)
+			_, err := client.CancelOrder(tc.ctx, &orderv1.CancelOrderRequest{OrderId: tc.id})
+			if got := connect.CodeOf(err); got != tc.want {
+				t.Fatalf("code = %v (err %v); want %v", got, err, tc.want)
+			}
+			if tc.want == connect.CodeFailedPrecondition && !strings.Contains(err.Error(), "DELIVERED") {
+				t.Errorf("err = %v; want it to name the order's status", err)
+			}
+		})
+	}
+}
+
+func TestRPC_CancelOrder_Replayed(t *testing.T) {
+	o := ordering.Order{ID: uuid.Must(uuid.NewV7()), CustomerID: olenaID, RestaurantID: khreshchat, Status: ordering.StatusCancelled, Version: 3}
+	client, _ := rpcClient(t, &fakeStore{order: o, replayed: true})
+	resp, err := client.CancelOrder(as(olena), &orderv1.CancelOrderRequest{OrderId: o.ID.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.GetReplayed() || resp.GetOrder().GetStatus() != orderv1.OrderStatus_ORDER_STATUS_CANCELLED || resp.GetOrder().GetId() != o.ID.String() {
+		t.Fatalf("resp = %v; want the cancelled order, replayed", resp)
 	}
 }

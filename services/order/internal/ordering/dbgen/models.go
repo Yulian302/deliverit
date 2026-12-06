@@ -11,6 +11,13 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type AggregateVersion struct {
+	Consumer    string
+	AggregateID string
+	LastVersion int64
+	UpdatedAt   time.Time
+}
+
 type IdempotencyKey struct {
 	Scope       string
 	Key         string
@@ -40,6 +47,7 @@ type Order struct {
 	Version         int32
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+	VoidPending     bool
 }
 
 type OrderItem struct {
@@ -61,6 +69,12 @@ type Outbox struct {
 	Headers   []byte
 	CreatedAt time.Time
 	SentAt    pgtype.Timestamptz
+}
+
+type ProcessedMessage struct {
+	Consumer    string
+	MessageID   uuid.UUID
+	ProcessedAt time.Time
 }
 
 type Restaurant struct {

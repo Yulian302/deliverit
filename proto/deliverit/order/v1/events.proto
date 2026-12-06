@@ -13,3 +13,26 @@ import "deliverit/order/v1/order.proto";
 message OrderPlaced {
   Order order = 1;
 }
+
+// OrderPaymentAuthorized: envelope type "order.payment_authorized". The
+// payment was authorized and the order moved to AWAITING_RESTAURANT.
+message OrderPaymentAuthorized {
+  string order_id = 1;
+  // The Payment service's payment ID.
+  string payment_id = 2;
+}
+
+// OrderFailed: envelope type "order.failed". The order moved to FAILED.
+message OrderFailed {
+  string order_id = 1;
+  // Why: "payment_declined" or "payment_timeout".
+  string reason = 2;
+}
+
+// OrderCancelled: envelope type "order.cancelled". The order moved to
+// CANCELLED; its payment is to be voided.
+message OrderCancelled {
+  string order_id = 1;
+  // Why: "customer_cancelled".
+  string reason = 2;
+}

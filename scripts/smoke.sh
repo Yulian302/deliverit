@@ -8,14 +8,19 @@
 #   4. demo login gives a token the Gateway accepts, and no token is a 401;
 #   5. a customer reads a menu and places an order; 10 racing duplicates with
 #      one Idempotency-Key make ONE order and ONE order.placed event in Kafka;
-#      key reuse is a 422; another customer can't see the order;
-#   6. the search request is ONE trace in Tempo: gateway → order → postgres;
+#      key reuse is a 422; another customer can't see the order; the payment
+#      worker gets it paid (AWAITING_RESTAURANT, order.payment_authorized);
+#      the customer cancels it (twice: the repeat is a replay), and the
+#      worker voids its payment (order.cancelled, payment VOIDED);
+#   6. the search request is ONE trace in Tempo: gateway → order → postgres,
+#      and the order's trace runs on through Kafka to the worker and Payment;
 #   7. its log lines from both services are in Loki, linked by trace ID.
 #
 # Needs curl and jq. Exits non-zero, with the reason, on the first failure.
 set -euo pipefail
 
 GATEWAY=${GATEWAY_URL:-http://localhost:8080}
+PAYMENT=${PAYMENT_URL:-http://localhost:8082}
 GRAFANA=${GRAFANA_URL:-http://localhost:3000}
 TEMPO="$GRAFANA/api/datasources/proxy/uid/tempo"
 LOKI="$GRAFANA/api/datasources/proxy/uid/loki"
@@ -141,9 +146,41 @@ kafka_events() {
   [[ -s "$tmp/events" ]]
 }
 retry 20 kafka_events || fail "no orders.events record with key $order_id within 20s"
-[[ $(wc -l < "$tmp/events") == 1 ]] || fail "$(wc -l < "$tmp/events") records for order $order_id; want exactly 1"
-grep -q 'event-type:order.placed' "$tmp/events" || fail "record headers lack event-type:order.placed: $(cat "$tmp/events")"
+placed=$(grep -c 'event-type:order.placed' "$tmp/events" || true)
+[[ $placed == 1 ]] || fail "$placed order.placed records for order $order_id; want exactly 1"
 pass "orders.events has exactly one order.placed record, key $order_id"
+
+# The payment worker consumes order.placed and Payment authorizes the order.
+order_status() {
+  curl -fsS -H "Authorization: Bearer $token" "$GATEWAY/v1/orders/$order_id" | jq -r .status
+}
+order_paid() { [[ $(order_status) == AWAITING_RESTAURANT ]]; }
+retry 20 order_paid || fail "order $order_id is $(order_status) after 20s; want AWAITING_RESTAURANT (paid)"
+paid_event() { kafka_events && grep -q 'event-type:order.payment_authorized' "$tmp/events"; }
+retry 20 paid_event || fail "no order.payment_authorized record for $order_id within 20s"
+pass "the payment worker got it paid: AWAITING_RESTAURANT, order.payment_authorized in Kafka"
+
+cancel() { # $1 = output file (headers in $1.headers); prints the status
+  curl -sS -o "$1" -D "$1.headers" -w '%{http_code}' -X POST -H "Authorization: Bearer $token" \
+    -H "Idempotency-Key: cancel-$order_id" "$GATEWAY/v1/orders/$order_id/cancel"
+}
+status=$(cancel "$tmp/cancel.json")
+[[ $status == 200 && $(jq -r .status "$tmp/cancel.json") == CANCELLED ]] || fail "cancel: status $status, want 200 CANCELLED: $(cat "$tmp/cancel.json")"
+status=$(cancel "$tmp/cancel2.json")
+[[ $status == 200 ]] && grep -qi '^idempotent-replayed: true' "$tmp/cancel2.json.headers" || fail "repeated cancel: status $status, want 200 with Idempotent-Replayed: true"
+pass "POST /cancel → 200 CANCELLED; the repeat → 200, Idempotent-Replayed"
+cancelled_event() { kafka_events && grep -q 'event-type:order.cancelled' "$tmp/events"; }
+retry 20 cancelled_event || fail "no order.cancelled record for $order_id within 20s"
+cancelled=$(grep -c 'event-type:order.cancelled' "$tmp/events" || true)
+[[ $cancelled == 1 ]] || fail "$cancelled order.cancelled records; want exactly 1 (the repeat must write nothing)"
+# Ask Payment directly (its Connect port is published for debugging).
+payment_status() {
+  curl -fsS -H 'Content-Type: application/json' -d "{\"orderId\":\"$order_id\"}" \
+    "$PAYMENT/deliverit.payment.v1.PaymentService/GetPayment" | jq -r .payment.status
+}
+payment_voided() { [[ $(payment_status) == PAYMENT_STATUS_VOIDED ]]; }
+retry 20 payment_voided || fail "payment of $order_id is $(payment_status) after 20s; want PAYMENT_STATUS_VOIDED"
+pass "one order.cancelled in Kafka, and the worker voided the payment (VOIDED)"
 
 # ── 6 ──────────────────────────────────────────────────────────────────────
 step "6. One trace in Tempo: gateway → order → postgres"
@@ -181,14 +218,18 @@ place_trace_complete() {
   spans_of_trace &&
     has_span "gateway|SPAN_KIND_SERVER|POST /v1/orders" &&
     has_span "order|SPAN_KIND_SERVER|deliverit.order.v1.OrderService/PlaceOrder" &&
-    has_span "order|SPAN_KIND_PRODUCER|orders.events publish"
+    has_span "order|SPAN_KIND_PRODUCER|orders.events publish" &&
+    has_span "order|SPAN_KIND_CONSUMER|orders.events process" &&
+    has_span "order|SPAN_KIND_CLIENT|deliverit.payment.v1.PaymentService/Authorize" &&
+    has_span "payment|SPAN_KIND_SERVER|deliverit.payment.v1.PaymentService/Authorize"
 }
 if ! retry 30 place_trace_complete; then
   echo "    spans found:" >&2; sed 's/^/      /' "$tmp/spans" >&2 2>/dev/null || true
-  fail "place-order trace $trace_id has no Kafka publish span after 30s"
+  fail "place-order trace $trace_id incomplete after 30s (want Kafka publish, consume and Payment spans)"
 fi
 trace_id=$search_trace
 pass "order    PRODUCER orders.events publish (same trace as POST /v1/orders)"
+pass "order    CONSUMER orders.events process → payment SERVER PaymentService/Authorize"
 
 # ── 7 ──────────────────────────────────────────────────────────────────────
 step "7. Logs in Loki, linked to the trace"

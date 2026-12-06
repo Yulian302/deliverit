@@ -1,0 +1,97 @@
+syntax = "proto3";
+
+// Payment service's internal RPC API: a mock payment provider (PSP). Called
+// by Order over Connect-RPC; never exposed to browsers.
+//
+// Every call is keyed by order_id (SPEC §8.1): repeating a call returns the
+// original result, so callers may retry any of them safely.
+//
+// Compatibility rules (checked by `buf breaking`): never reuse or renumber a
+// field, never change a field's type; add new fields with new numbers.
+package deliverit.payment.v1;
+
+option go_package = "github.com/Yulian302/deliverit/gen/deliverit/payment/v1;paymentv1";
+
+import "google/protobuf/timestamp.proto";
+
+service PaymentService {
+  // Authorize reserves amount_minor for the order. If the order already has a
+  // payment, that payment is returned unchanged, whatever its status. A
+  // decline is a result (status FAILED, decline_reason set), not an error.
+  // Errors: INVALID_ARGUMENT for a bad order_id, amount or currency;
+  // FAILED_PRECONDITION if the order's payment has another amount or currency;
+  // UNAVAILABLE when the provider is down (retryable).
+  rpc Authorize(AuthorizeRequest) returns (AuthorizeResponse);
+  // Capture takes an authorized payment. Capturing a captured payment returns
+  // it. Errors: FAILED_PRECONDITION unless AUTHORIZED or CAPTURED (also when
+  // there is no payment).
+  rpc Capture(CaptureRequest) returns (CaptureResponse);
+  // Void releases an authorized payment. Voiding a VOIDED or FAILED payment
+  // returns it. With no payment yet, it records a VOIDED one, so a later
+  // Authorize for the order returns that instead of authorizing.
+  // Errors: FAILED_PRECONDITION if CAPTURED.
+  rpc Void(VoidRequest) returns (VoidResponse);
+  // GetPayment returns the order's payment. Errors: NOT_FOUND if none.
+  rpc GetPayment(GetPaymentRequest) returns (GetPaymentResponse);
+}
+
+message AuthorizeRequest {
+  // UUID of the order; the idempotency key.
+  string order_id = 1;
+  // Amount in minor units of currency; > 0.
+  int64 amount_minor = 2;
+  // ISO 4217 code, e.g. "UAH".
+  string currency = 3;
+}
+
+message AuthorizeResponse {
+  Payment payment = 1;
+}
+
+message CaptureRequest {
+  string order_id = 1;
+}
+
+message CaptureResponse {
+  Payment payment = 1;
+}
+
+message VoidRequest {
+  string order_id = 1;
+}
+
+message VoidResponse {
+  Payment payment = 1;
+}
+
+message GetPaymentRequest {
+  string order_id = 1;
+}
+
+message GetPaymentResponse {
+  Payment payment = 1;
+}
+
+// The Payment state machine (SPEC §5): AUTHORIZED → CAPTURED | VOIDED, or
+// FAILED when authorization is declined.
+enum PaymentStatus {
+  PAYMENT_STATUS_UNSPECIFIED = 0;
+  PAYMENT_STATUS_AUTHORIZED = 1;
+  PAYMENT_STATUS_CAPTURED = 2;
+  PAYMENT_STATUS_VOIDED = 3;
+  PAYMENT_STATUS_FAILED = 4;
+}
+
+message Payment {
+  // UUID (v7) of the payment.
+  string id = 1;
+  string order_id = 2;
+  PaymentStatus status = 3;
+  // 0 for a void recorded before any authorization.
+  int64 amount_minor = 4;
+  string currency = 5;
+  // Why authorization failed; empty unless status is FAILED.
+  string decline_reason = 6;
+  google.protobuf.Timestamp created_at = 7;
+  google.protobuf.Timestamp updated_at = 8;
+}

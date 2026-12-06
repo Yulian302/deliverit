@@ -31,6 +31,9 @@ func setEnv(t *testing.T, addr, dsn string) {
 	// Nothing listens there: the relay just keeps retrying, which is what it
 	// does in production while Kafka is down.
 	t.Setenv("KAFKA_BROKERS", "127.0.0.1:1")
+	// Nothing listens there either: payments stay unknown and orders stay
+	// PENDING_PAYMENT, as they do in production while Payment is down.
+	t.Setenv("PAYMENT_URL", "http://127.0.0.1:1")
 }
 
 // startOrder runs Order's serve mode in-process until the test ends or stop is
@@ -170,5 +173,26 @@ func TestOrder_MigrateDoesNotNeedKafka(t *testing.T) {
 	err := start(context.Background(), []string{"migrate"}, io.Discard)
 	if err != nil && strings.Contains(err.Error(), "KAFKA_BROKERS") {
 		t.Fatalf("migrate asked for Kafka: %v", err)
+	}
+}
+
+func TestOrder_MissingPaymentURLFails(t *testing.T) {
+	setEnv(t, freeAddr(t), "postgres://u:p@127.0.0.1:1/db")
+	t.Setenv("PAYMENT_URL", "")
+	err := start(context.Background(), nil, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "PAYMENT_URL") {
+		t.Fatalf("err = %v; want an error naming PAYMENT_URL", err)
+	}
+}
+
+// migrate and kafka-init don't call Payment.
+func TestOrder_JobsDoNotNeedPaymentURL(t *testing.T) {
+	setEnv(t, freeAddr(t), "postgres://u:p@127.0.0.1:1/db")
+	t.Setenv("PAYMENT_URL", "")
+	t.Setenv("MIGRATE_WAIT", "100ms")
+	for _, mode := range []string{"migrate", "kafka-init"} {
+		if err := start(context.Background(), []string{mode}, io.Discard); err != nil && strings.Contains(err.Error(), "PAYMENT_URL") {
+			t.Errorf("%s: err = %v; it must not need PAYMENT_URL", mode, err)
+		}
 	}
 }

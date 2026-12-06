@@ -809,6 +809,105 @@ func (x *GetOrderResponse) GetOrder() *Order {
 	return nil
 }
 
+type CancelOrderRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// UUID.
+	OrderId       string `protobuf:"bytes,1,opt,name=order_id,json=orderId,proto3" json:"order_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelOrderRequest) Reset() {
+	*x = CancelOrderRequest{}
+	mi := &file_deliverit_order_v1_order_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelOrderRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelOrderRequest) ProtoMessage() {}
+
+func (x *CancelOrderRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_deliverit_order_v1_order_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelOrderRequest.ProtoReflect.Descriptor instead.
+func (*CancelOrderRequest) Descriptor() ([]byte, []int) {
+	return file_deliverit_order_v1_order_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *CancelOrderRequest) GetOrderId() string {
+	if x != nil {
+		return x.OrderId
+	}
+	return ""
+}
+
+type CancelOrderResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The order as it is now (CANCELLED).
+	Order *Order `protobuf:"bytes,1,opt,name=order,proto3" json:"order,omitempty"`
+	// True when the order was already cancelled before this request.
+	Replayed      bool `protobuf:"varint,2,opt,name=replayed,proto3" json:"replayed,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelOrderResponse) Reset() {
+	*x = CancelOrderResponse{}
+	mi := &file_deliverit_order_v1_order_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelOrderResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelOrderResponse) ProtoMessage() {}
+
+func (x *CancelOrderResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_deliverit_order_v1_order_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelOrderResponse.ProtoReflect.Descriptor instead.
+func (*CancelOrderResponse) Descriptor() ([]byte, []int) {
+	return file_deliverit_order_v1_order_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *CancelOrderResponse) GetOrder() *Order {
+	if x != nil {
+		return x.Order
+	}
+	return nil
+}
+
+func (x *CancelOrderResponse) GetReplayed() bool {
+	if x != nil {
+		return x.Replayed
+	}
+	return false
+}
+
 type Order struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// UUID (v7).
@@ -831,7 +930,7 @@ type Order struct {
 
 func (x *Order) Reset() {
 	*x = Order{}
-	mi := &file_deliverit_order_v1_order_proto_msgTypes[12]
+	mi := &file_deliverit_order_v1_order_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -843,7 +942,7 @@ func (x *Order) String() string {
 func (*Order) ProtoMessage() {}
 
 func (x *Order) ProtoReflect() protoreflect.Message {
-	mi := &file_deliverit_order_v1_order_proto_msgTypes[12]
+	mi := &file_deliverit_order_v1_order_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -856,7 +955,7 @@ func (x *Order) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Order.ProtoReflect.Descriptor instead.
 func (*Order) Descriptor() ([]byte, []int) {
-	return file_deliverit_order_v1_order_proto_rawDescGZIP(), []int{12}
+	return file_deliverit_order_v1_order_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *Order) GetId() string {
@@ -943,7 +1042,7 @@ type OrderItem struct {
 
 func (x *OrderItem) Reset() {
 	*x = OrderItem{}
-	mi := &file_deliverit_order_v1_order_proto_msgTypes[13]
+	mi := &file_deliverit_order_v1_order_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -955,7 +1054,7 @@ func (x *OrderItem) String() string {
 func (*OrderItem) ProtoMessage() {}
 
 func (x *OrderItem) ProtoReflect() protoreflect.Message {
-	mi := &file_deliverit_order_v1_order_proto_msgTypes[13]
+	mi := &file_deliverit_order_v1_order_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -968,7 +1067,7 @@ func (x *OrderItem) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OrderItem.ProtoReflect.Descriptor instead.
 func (*OrderItem) Descriptor() ([]byte, []int) {
-	return file_deliverit_order_v1_order_proto_rawDescGZIP(), []int{13}
+	return file_deliverit_order_v1_order_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *OrderItem) GetMenuItemId() string {
@@ -1053,7 +1152,12 @@ const file_deliverit_order_v1_order_proto_rawDesc = "" +
 	"\x0fGetOrderRequest\x12\x19\n" +
 	"\border_id\x18\x01 \x01(\tR\aorderId\"C\n" +
 	"\x10GetOrderResponse\x12/\n" +
-	"\x05order\x18\x01 \x01(\v2\x19.deliverit.order.v1.OrderR\x05order\"\x9f\x03\n" +
+	"\x05order\x18\x01 \x01(\v2\x19.deliverit.order.v1.OrderR\x05order\"/\n" +
+	"\x12CancelOrderRequest\x12\x19\n" +
+	"\border_id\x18\x01 \x01(\tR\aorderId\"b\n" +
+	"\x13CancelOrderResponse\x12/\n" +
+	"\x05order\x18\x01 \x01(\v2\x19.deliverit.order.v1.OrderR\x05order\x12\x1a\n" +
+	"\breplayed\x18\x02 \x01(\bR\breplayed\"\x9f\x03\n" +
 	"\x05Order\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1f\n" +
 	"\vcustomer_id\x18\x02 \x01(\tR\n" +
@@ -1084,13 +1188,14 @@ const file_deliverit_order_v1_order_proto_rawDesc = "" +
 	"\x16ORDER_STATUS_PICKED_UP\x10\x05\x12\x1a\n" +
 	"\x16ORDER_STATUS_DELIVERED\x10\x06\x12\x1a\n" +
 	"\x16ORDER_STATUS_CANCELLED\x10\a\x12\x17\n" +
-	"\x13ORDER_STATUS_FAILED\x10\b2\x82\x03\n" +
+	"\x13ORDER_STATUS_FAILED\x10\b2\xe2\x03\n" +
 	"\fOrderService\x12j\n" +
 	"\x0fListRestaurants\x12*.deliverit.order.v1.ListRestaurantsRequest\x1a+.deliverit.order.v1.ListRestaurantsResponse\x12R\n" +
 	"\aGetMenu\x12\".deliverit.order.v1.GetMenuRequest\x1a#.deliverit.order.v1.GetMenuResponse\x12[\n" +
 	"\n" +
 	"PlaceOrder\x12%.deliverit.order.v1.PlaceOrderRequest\x1a&.deliverit.order.v1.PlaceOrderResponse\x12U\n" +
-	"\bGetOrder\x12#.deliverit.order.v1.GetOrderRequest\x1a$.deliverit.order.v1.GetOrderResponseB?Z=github.com/Yulian302/deliverit/gen/deliverit/order/v1;orderv1b\x06proto3"
+	"\bGetOrder\x12#.deliverit.order.v1.GetOrderRequest\x1a$.deliverit.order.v1.GetOrderResponse\x12^\n" +
+	"\vCancelOrder\x12&.deliverit.order.v1.CancelOrderRequest\x1a'.deliverit.order.v1.CancelOrderResponseB?Z=github.com/Yulian302/deliverit/gen/deliverit/order/v1;orderv1b\x06proto3"
 
 var (
 	file_deliverit_order_v1_order_proto_rawDescOnce sync.Once
@@ -1105,7 +1210,7 @@ func file_deliverit_order_v1_order_proto_rawDescGZIP() []byte {
 }
 
 var file_deliverit_order_v1_order_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_deliverit_order_v1_order_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_deliverit_order_v1_order_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_deliverit_order_v1_order_proto_goTypes = []any{
 	(OrderStatus)(0),                // 0: deliverit.order.v1.OrderStatus
 	(*ListRestaurantsRequest)(nil),  // 1: deliverit.order.v1.ListRestaurantsRequest
@@ -1120,9 +1225,11 @@ var file_deliverit_order_v1_order_proto_goTypes = []any{
 	(*PlaceOrderResponse)(nil),      // 10: deliverit.order.v1.PlaceOrderResponse
 	(*GetOrderRequest)(nil),         // 11: deliverit.order.v1.GetOrderRequest
 	(*GetOrderResponse)(nil),        // 12: deliverit.order.v1.GetOrderResponse
-	(*Order)(nil),                   // 13: deliverit.order.v1.Order
-	(*OrderItem)(nil),               // 14: deliverit.order.v1.OrderItem
-	(*timestamppb.Timestamp)(nil),   // 15: google.protobuf.Timestamp
+	(*CancelOrderRequest)(nil),      // 13: deliverit.order.v1.CancelOrderRequest
+	(*CancelOrderResponse)(nil),     // 14: deliverit.order.v1.CancelOrderResponse
+	(*Order)(nil),                   // 15: deliverit.order.v1.Order
+	(*OrderItem)(nil),               // 16: deliverit.order.v1.OrderItem
+	(*timestamppb.Timestamp)(nil),   // 17: google.protobuf.Timestamp
 }
 var file_deliverit_order_v1_order_proto_depIdxs = []int32{
 	2,  // 0: deliverit.order.v1.ListRestaurantsResponse.restaurants:type_name -> deliverit.order.v1.Restaurant
@@ -1130,25 +1237,28 @@ var file_deliverit_order_v1_order_proto_depIdxs = []int32{
 	5,  // 2: deliverit.order.v1.GetMenuResponse.items:type_name -> deliverit.order.v1.MenuItem
 	8,  // 3: deliverit.order.v1.PlaceOrderRequest.lines:type_name -> deliverit.order.v1.OrderLine
 	9,  // 4: deliverit.order.v1.PlaceOrderRequest.delivery:type_name -> deliverit.order.v1.DeliveryLocation
-	13, // 5: deliverit.order.v1.PlaceOrderResponse.order:type_name -> deliverit.order.v1.Order
-	13, // 6: deliverit.order.v1.GetOrderResponse.order:type_name -> deliverit.order.v1.Order
-	0,  // 7: deliverit.order.v1.Order.status:type_name -> deliverit.order.v1.OrderStatus
-	14, // 8: deliverit.order.v1.Order.items:type_name -> deliverit.order.v1.OrderItem
-	9,  // 9: deliverit.order.v1.Order.delivery:type_name -> deliverit.order.v1.DeliveryLocation
-	15, // 10: deliverit.order.v1.Order.created_at:type_name -> google.protobuf.Timestamp
-	1,  // 11: deliverit.order.v1.OrderService.ListRestaurants:input_type -> deliverit.order.v1.ListRestaurantsRequest
-	4,  // 12: deliverit.order.v1.OrderService.GetMenu:input_type -> deliverit.order.v1.GetMenuRequest
-	7,  // 13: deliverit.order.v1.OrderService.PlaceOrder:input_type -> deliverit.order.v1.PlaceOrderRequest
-	11, // 14: deliverit.order.v1.OrderService.GetOrder:input_type -> deliverit.order.v1.GetOrderRequest
-	3,  // 15: deliverit.order.v1.OrderService.ListRestaurants:output_type -> deliverit.order.v1.ListRestaurantsResponse
-	6,  // 16: deliverit.order.v1.OrderService.GetMenu:output_type -> deliverit.order.v1.GetMenuResponse
-	10, // 17: deliverit.order.v1.OrderService.PlaceOrder:output_type -> deliverit.order.v1.PlaceOrderResponse
-	12, // 18: deliverit.order.v1.OrderService.GetOrder:output_type -> deliverit.order.v1.GetOrderResponse
-	15, // [15:19] is the sub-list for method output_type
-	11, // [11:15] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	15, // 5: deliverit.order.v1.PlaceOrderResponse.order:type_name -> deliverit.order.v1.Order
+	15, // 6: deliverit.order.v1.GetOrderResponse.order:type_name -> deliverit.order.v1.Order
+	15, // 7: deliverit.order.v1.CancelOrderResponse.order:type_name -> deliverit.order.v1.Order
+	0,  // 8: deliverit.order.v1.Order.status:type_name -> deliverit.order.v1.OrderStatus
+	16, // 9: deliverit.order.v1.Order.items:type_name -> deliverit.order.v1.OrderItem
+	9,  // 10: deliverit.order.v1.Order.delivery:type_name -> deliverit.order.v1.DeliveryLocation
+	17, // 11: deliverit.order.v1.Order.created_at:type_name -> google.protobuf.Timestamp
+	1,  // 12: deliverit.order.v1.OrderService.ListRestaurants:input_type -> deliverit.order.v1.ListRestaurantsRequest
+	4,  // 13: deliverit.order.v1.OrderService.GetMenu:input_type -> deliverit.order.v1.GetMenuRequest
+	7,  // 14: deliverit.order.v1.OrderService.PlaceOrder:input_type -> deliverit.order.v1.PlaceOrderRequest
+	11, // 15: deliverit.order.v1.OrderService.GetOrder:input_type -> deliverit.order.v1.GetOrderRequest
+	13, // 16: deliverit.order.v1.OrderService.CancelOrder:input_type -> deliverit.order.v1.CancelOrderRequest
+	3,  // 17: deliverit.order.v1.OrderService.ListRestaurants:output_type -> deliverit.order.v1.ListRestaurantsResponse
+	6,  // 18: deliverit.order.v1.OrderService.GetMenu:output_type -> deliverit.order.v1.GetMenuResponse
+	10, // 19: deliverit.order.v1.OrderService.PlaceOrder:output_type -> deliverit.order.v1.PlaceOrderResponse
+	12, // 20: deliverit.order.v1.OrderService.GetOrder:output_type -> deliverit.order.v1.GetOrderResponse
+	14, // 21: deliverit.order.v1.OrderService.CancelOrder:output_type -> deliverit.order.v1.CancelOrderResponse
+	17, // [17:22] is the sub-list for method output_type
+	12, // [12:17] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_deliverit_order_v1_order_proto_init() }
@@ -1162,7 +1272,7 @@ func file_deliverit_order_v1_order_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_deliverit_order_v1_order_proto_rawDesc), len(file_deliverit_order_v1_order_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   14,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

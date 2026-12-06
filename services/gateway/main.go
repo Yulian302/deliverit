@@ -22,6 +22,9 @@ import (
 
 	"connectrpc.com/connect"
 	"connectrpc.com/otelconnect"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 
 	"github.com/Yulian302/deliverit/gen/deliverit/order/v1/orderv1connect"
 	"github.com/Yulian302/deliverit/platform/config"
@@ -33,6 +36,7 @@ import (
 	"github.com/Yulian302/deliverit/platform/telemetry"
 	"github.com/Yulian302/deliverit/services/gateway/internal/api"
 	"github.com/Yulian302/deliverit/services/gateway/internal/auth"
+	"github.com/Yulian302/deliverit/services/gateway/internal/gps"
 )
 
 // settings is the Gateway's configuration.
@@ -46,6 +50,12 @@ type settings struct {
 	JWTSigningKey string `env:"JWT_SIGNING_KEY,required,notEmpty"`
 	// JWTTTL is how long a login token stays valid.
 	JWTTTL time.Duration `env:"JWT_TTL" envDefault:"12h"`
+	// KafkaBrokers is where couriers' GPS points go (topic courier.gps).
+	// The producer connects lazily, so the Gateway starts with Kafka down.
+	KafkaBrokers []string `env:"KAFKA_BROKERS,required,notEmpty" envSeparator:","`
+	// WSOriginPatterns are the browser origins allowed to open WebSockets
+	// besides the Gateway's own host, e.g. "localhost:3000" for the web app.
+	WSOriginPatterns []string `env:"WS_ORIGIN_PATTERNS" envSeparator:","`
 }
 
 const (
@@ -60,6 +70,9 @@ const (
 	upstreamDialTimeout = 1 * time.Second
 	// telemetryFlushTimeout bounds how long exit waits for the last spans.
 	telemetryFlushTimeout = 5 * time.Second
+	// socketDrainTimeout bounds, after the HTTP server has drained, waiting
+	// for the WebSockets' close handshakes and then the GPS producer's flush.
+	socketDrainTimeout = 5 * time.Second
 )
 
 func main() {
@@ -138,6 +151,33 @@ func serve(ctx context.Context, cfg settings, log *slog.Logger) (err error) {
 		return err
 	}
 
+	producer, err := gps.NewProducer(cfg.KafkaBrokers, log)
+	if err != nil {
+		return err
+	}
+	sockets := api.NewSockets()
+	courierSocket := api.NewCourierSocketHandler(issuer, producer, sockets, log,
+		api.CourierSocketOptions{OriginPatterns: cfg.WSOriginPatterns})
+	if err := registerGPSMetrics(producer, courierSocket); err != nil {
+		producer.Close()
+		return err
+	}
+	// Runs after everything else in serve: the sockets are closed by then
+	// (RegisterOnShutdown below), so no new points arrive during the flush.
+	defer func() {
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), socketDrainTimeout)
+		defer cancel()
+		if werr := sockets.Wait(dctx); werr != nil {
+			log.Warn("websockets still open at exit", slog.Int64("open", courierSocket.Counts().Open))
+		}
+		// A warning, not an exit error: GPS points are allowed to be lost
+		// (SPEC §7.5), and with Kafka down this flush can never finish.
+		if ferr := producer.Flush(dctx); ferr != nil {
+			log.Warn("gps points not flushed at exit", slog.Any("error", ferr))
+		}
+		producer.Close()
+	}()
+
 	// Application routes (the public contract is api/openapi.yaml).
 	// Method-specific patterns: other methods get 405 from the mux.
 	app := http.NewServeMux()
@@ -147,6 +187,7 @@ func serve(ctx context.Context, cfg settings, log *slog.Logger) (err error) {
 	app.Handle("GET /v1/restaurants/{id}/menu", telemetry.Route(api.NewMenuHandler(order, log)))
 	app.Handle("POST /v1/orders", telemetry.Route(api.RequireRole(identity.RoleCustomer)(api.NewPlaceOrderHandler(order, log))))
 	app.Handle("GET /v1/orders/{id}", telemetry.Route(api.RequireRole()(api.NewGetOrderHandler(order, log))))
+	app.Handle("POST /v1/orders/{id}/cancel", telemetry.Route(api.RequireRole(identity.RoleCustomer)(api.NewCancelOrderHandler(order, log))))
 
 	// Order matters (first = outermost):
 	//   telemetry  starts the span and puts trace IDs in ctx, so everything
@@ -158,16 +199,60 @@ func serve(ctx context.Context, cfg settings, log *slog.Logger) (err error) {
 	//   Authenticate verifies a bearer token (if any) and puts the caller's
 	//              identity in ctx; routes that need one add RequireRole;
 	//   Deadline   innermost, closest to the handler that uses the ctx.
-	handler := telemetry.PublicHTTPHandler(httpx.Chain(app,
+	appChain := httpx.Chain(app,
 		httpx.RequestID,
 		httpx.AccessLog(log),
 		httpx.Recover(log),
 		api.Authenticate(issuer),
 		httpx.Deadline(requestDeadline),
-	), cfg.ServiceName)
+	)
+
+	// WebSockets get their own, shorter chain: no Deadline (a socket lives
+	// for hours, the 5s limit would kill it) and no Authenticate (the token
+	// comes in the subprotocol list; the handler checks it before upgrading).
+	ws := httpx.Chain(telemetry.Route(courierSocket),
+		httpx.RequestID,
+		httpx.AccessLog(log),
+		httpx.Recover(log),
+	)
+	handler := telemetry.PublicHTTPHandler(routes(appChain, ws), cfg.ServiceName)
 
 	srv := httpx.NewServer(cfg.HTTPAddr, health.WithProbes(hc, handler))
+	// Shutdown doesn't see hijacked connections; this closes them with
+	// 1012 "reconnect" as soon as shutdown starts (SPEC §8 shutdown order).
+	srv.RegisterOnShutdown(sockets.CloseAll)
 	return run.ServeHTTP(ctx, log, srv, hc, cfg.ShutdownGrace)
+}
+
+// registerGPSMetrics exports gateway.gps.points{result} and
+// gateway.ws.connections from the producer's and the socket's counts.
+func registerGPSMetrics(p *gps.Producer, h *api.CourierSocket) error {
+	m := otel.Meter("github.com/Yulian302/deliverit/services/gateway")
+	_, err := m.Int64ObservableCounter("gateway.gps.points",
+		metric.WithDescription("Courier GPS points, by result: produced, invalid, rate, buffer, failed"),
+		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+			pc, sc := p.Counts(), h.Counts()
+			for result, n := range map[string]int64{
+				"produced": pc.Produced, "failed": pc.Failed, "buffer": pc.Buffer,
+				"invalid": sc.Invalid, "rate": sc.Rate,
+			} {
+				o.Observe(n, metric.WithAttributes(attribute.String("result", result)))
+			}
+			return nil
+		}))
+	if err != nil {
+		return fmt.Errorf("register gps metrics: %w", err)
+	}
+	_, err = m.Int64ObservableUpDownCounter("gateway.ws.connections",
+		metric.WithDescription("Open courier WebSockets"),
+		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+			o.Observe(h.Counts().Open)
+			return nil
+		}))
+	if err != nil {
+		return fmt.Errorf("register ws metrics: %w", err)
+	}
+	return nil
 }
 
 // newOrderClient builds the Connect client for the Order service.
@@ -195,4 +280,26 @@ func newOrderClient(baseURL string) (orderv1connect.OrderServiceClient, error) {
 		DialContext: (&net.Dialer{Timeout: upstreamDialTimeout}).DialContext,
 	}}
 	return orderv1connect.NewOrderServiceClient(httpClient, baseURL, connect.WithInterceptors(tracing, identity.Interceptor())), nil
+}
+
+// courierSocketPath is the courier's GPS WebSocket (api/websocket.md).
+const courierSocketPath = "/ws/courier"
+
+// routes sends the WebSocket path to ws and everything else to app.
+//
+// Not one ServeMux in front of both: a mux sets its pattern on the request
+// it receives, here the tracing handler's own, and otelhttp names the span
+// after that pattern once the handler returns. A catch-all "/" for app
+// would rename every app span "GET /", overwriting what telemetry.Route set.
+// The WebSocket's own mux is fine: its pattern is the route.
+func routes(app, ws http.Handler) http.Handler {
+	wsMux := http.NewServeMux()
+	wsMux.Handle("GET "+courierSocketPath, ws)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == courierSocketPath {
+			wsMux.ServeHTTP(w, r)
+			return
+		}
+		app.ServeHTTP(w, r)
+	})
 }

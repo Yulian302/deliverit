@@ -33,13 +33,15 @@ type fakeOrder struct {
 
 	// The other RPCs (orders_test.go): canned responses, the error they
 	// all return, and the last request each got.
-	menu     *orderv1.GetMenuResponse
-	placed   *orderv1.PlaceOrderResponse
-	order    *orderv1.GetOrderResponse
-	err      error
-	gotMenu  *orderv1.GetMenuRequest
-	gotPlace *orderv1.PlaceOrderRequest
-	gotGet   *orderv1.GetOrderRequest
+	menu      *orderv1.GetMenuResponse
+	placed    *orderv1.PlaceOrderResponse
+	order     *orderv1.GetOrderResponse
+	err       error
+	gotMenu   *orderv1.GetMenuRequest
+	gotPlace  *orderv1.PlaceOrderRequest
+	gotGet    *orderv1.GetOrderRequest
+	cancel    *orderv1.CancelOrderResponse
+	gotCancel *orderv1.CancelOrderRequest
 }
 
 func (f *fakeOrder) ListRestaurants(ctx context.Context, req *orderv1.ListRestaurantsRequest) (*orderv1.ListRestaurantsResponse, error) {
