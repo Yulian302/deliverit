@@ -210,14 +210,12 @@ func serve(ctx context.Context, cfg settings, log *slog.Logger) (err error) {
 	// WebSockets get their own, shorter chain: no Deadline (a socket lives
 	// for hours, the 5s limit would kill it) and no Authenticate (the token
 	// comes in the subprotocol list; the handler checks it before upgrading).
-	root := http.NewServeMux()
-	root.Handle("/", appChain)
-	root.Handle("GET /ws/courier", httpx.Chain(telemetry.Route(courierSocket),
+	ws := httpx.Chain(telemetry.Route(courierSocket),
 		httpx.RequestID,
 		httpx.AccessLog(log),
 		httpx.Recover(log),
-	))
-	handler := telemetry.PublicHTTPHandler(root, cfg.ServiceName)
+	)
+	handler := telemetry.PublicHTTPHandler(routes(appChain, ws), cfg.ServiceName)
 
 	srv := httpx.NewServer(cfg.HTTPAddr, health.WithProbes(hc, handler))
 	// Shutdown doesn't see hijacked connections; this closes them with
@@ -282,4 +280,26 @@ func newOrderClient(baseURL string) (orderv1connect.OrderServiceClient, error) {
 		DialContext: (&net.Dialer{Timeout: upstreamDialTimeout}).DialContext,
 	}}
 	return orderv1connect.NewOrderServiceClient(httpClient, baseURL, connect.WithInterceptors(tracing, identity.Interceptor())), nil
+}
+
+// courierSocketPath is the courier's GPS WebSocket (api/websocket.md).
+const courierSocketPath = "/ws/courier"
+
+// routes sends the WebSocket path to ws and everything else to app.
+//
+// Not one ServeMux in front of both: a mux sets its pattern on the request
+// it receives, here the tracing handler's own, and otelhttp names the span
+// after that pattern once the handler returns. A catch-all "/" for app
+// would rename every app span "GET /", overwriting what telemetry.Route set.
+// The WebSocket's own mux is fine: its pattern is the route.
+func routes(app, ws http.Handler) http.Handler {
+	wsMux := http.NewServeMux()
+	wsMux.Handle("GET "+courierSocketPath, ws)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == courierSocketPath {
+			wsMux.ServeHTTP(w, r)
+			return
+		}
+		app.ServeHTTP(w, r)
+	})
 }
