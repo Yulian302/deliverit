@@ -21,22 +21,38 @@ func point() positions.Position {
 	return positions.Position{CourierID: courier, Lat: 50.4501, Lng: 30.5234, Seq: 7, TS: now.Add(-time.Second)}
 }
 
-// fakeStore records Save calls and answers with applied / err.
+// fakeStore records calls and answers with its fields.
 type fakeStore struct {
 	applied bool
 	err     error
 	saved   []positions.Position
 	seenAt  time.Time
+	savedAt time.Time // the now Save was given
+
+	found    bool
+	pos      positions.Position
+	lastSeen time.Time
+
+	nearby    []positions.NearbyCourier
+	query     positions.NearbyQuery
+	seenSince time.Time
 }
 
-func (f *fakeStore) Save(_ context.Context, p positions.Position, seenAt time.Time) (bool, error) {
+func (f *fakeStore) Save(_ context.Context, p positions.Position, seenAt, now time.Time) (bool, error) {
 	f.saved = append(f.saved, p)
 	f.seenAt = seenAt
+	f.savedAt = now
 	return f.applied, f.err
 }
 
 func (f *fakeStore) Get(context.Context, uuid.UUID) (positions.Position, time.Time, bool, error) {
-	return positions.Position{}, time.Time{}, false, nil
+	return f.pos, f.lastSeen, f.found, f.err
+}
+
+func (f *fakeStore) Nearby(_ context.Context, q positions.NearbyQuery, seenSince time.Time) ([]positions.NearbyCourier, error) {
+	f.query = q
+	f.seenSince = seenSince
+	return f.nearby, f.err
 }
 
 func newService(s positions.Store) *positions.Service {
@@ -106,6 +122,9 @@ func TestIngest_AppliedOrStale(t *testing.T) {
 		if err != nil || res != want {
 			t.Errorf("applied=%v: Ingest = %v, %v; want %v", applied, res, err, want)
 		}
+		if !store.savedAt.Equal(now) {
+			t.Errorf("Save got now = %v; want Location's clock %v (the publish throttle runs on it)", store.savedAt, now)
+		}
 		if !store.seenAt.Equal(received) {
 			t.Errorf("last seen = %v; want the receive time %v", store.seenAt, received)
 		}
@@ -127,5 +146,71 @@ func TestIngest_StoreErrorIsReturned(t *testing.T) {
 	_, err := newService(&fakeStore{err: down}).Ingest(context.Background(), point(), now)
 	if !errors.Is(err, down) || errors.Is(err, positions.ErrInvalid) {
 		t.Fatalf("err = %v; want the store's error, not ErrInvalid", err)
+	}
+}
+
+func TestNearbyQuery_Validate(t *testing.T) {
+	ok := func() positions.NearbyQuery {
+		return positions.NearbyQuery{Lat: 50.45, Lng: 30.52, RadiusM: 1000, Limit: 5}
+	}
+	bad := map[string]func(*positions.NearbyQuery){
+		"lat above GEO limit": func(q *positions.NearbyQuery) { q.Lat = 85.06 },
+		"lng -181":            func(q *positions.NearbyQuery) { q.Lng = -181 },
+		"lat NaN":             func(q *positions.NearbyQuery) { q.Lat = math.NaN() },
+		"radius 0":            func(q *positions.NearbyQuery) { q.RadiusM = 0 },
+		"radius negative":     func(q *positions.NearbyQuery) { q.RadiusM = -1 },
+		"radius NaN":          func(q *positions.NearbyQuery) { q.RadiusM = math.NaN() },
+		"radius above 50 km":  func(q *positions.NearbyQuery) { q.RadiusM = positions.MaxRadiusM + 1 },
+		"limit negative":      func(q *positions.NearbyQuery) { q.Limit = -1 },
+		"limit above 100":     func(q *positions.NearbyQuery) { q.Limit = positions.MaxNearbyLimit + 1 },
+	}
+	for name, mutate := range bad {
+		t.Run(name, func(t *testing.T) {
+			q := ok()
+			mutate(&q)
+			if err := q.Validate(); !errors.Is(err, positions.ErrInvalid) {
+				t.Fatalf("Validate = %v; want ErrInvalid", err)
+			}
+		})
+	}
+	q := ok()
+	q.RadiusM, q.Limit = positions.MaxRadiusM, positions.MaxNearbyLimit
+	if err := q.Validate(); err != nil {
+		t.Fatalf("Validate at the limits = %v; want valid", err)
+	}
+	q.Limit = 0
+	if err := q.Validate(); err != nil || q.Limit != positions.DefaultNearbyLimit {
+		t.Fatalf("limit 0: Validate = %v, limit %d; want valid, %d", err, q.Limit, positions.DefaultNearbyLimit)
+	}
+}
+
+func TestNearby_OnlyCouriersSeenWithinLiveWindow(t *testing.T) {
+	want := []positions.NearbyCourier{{Position: point(), LastSeen: now, DistanceM: 12}}
+	store := &fakeStore{nearby: want}
+	got, err := newService(store).Nearby(context.Background(), positions.NearbyQuery{Lat: 50.45, Lng: 30.52, RadiusM: 1000})
+	if err != nil || len(got) != 1 || got[0].DistanceM != 12 {
+		t.Fatalf("Nearby = %v, %v; want the store's result", got, err)
+	}
+	if !store.seenSince.Equal(now.Add(-positions.LiveWindow)) {
+		t.Errorf("seenSince = %v; want now - LiveWindow", store.seenSince)
+	}
+	if store.query.Limit != positions.DefaultNearbyLimit {
+		t.Errorf("store got limit %d; want the default %d", store.query.Limit, positions.DefaultNearbyLimit)
+	}
+}
+
+func TestNearby_InvalidNeverReachesStore(t *testing.T) {
+	store := &fakeStore{}
+	_, err := newService(store).Nearby(context.Background(), positions.NearbyQuery{Lat: 50, Lng: 30})
+	if !errors.Is(err, positions.ErrInvalid) || !store.seenSince.IsZero() {
+		t.Fatalf("Nearby = %v (store called: %v); want ErrInvalid, store untouched", err, !store.seenSince.IsZero())
+	}
+}
+
+func TestPosition_FromStore(t *testing.T) {
+	store := &fakeStore{found: true, pos: point(), lastSeen: now}
+	p, seen, found, err := newService(store).Position(context.Background(), courier)
+	if err != nil || !found || p != point() || !seen.Equal(now) {
+		t.Fatalf("Position = %v, %v, %v, %v; want the stored point", p, seen, found, err)
 	}
 }

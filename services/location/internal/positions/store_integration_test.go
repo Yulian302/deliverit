@@ -4,6 +4,7 @@ package positions_test
 
 import (
 	"context"
+	"math"
 	"math/rand/v2"
 	"sync"
 	"testing"
@@ -11,7 +12,10 @@ import (
 
 	"github.com/google/uuid"
 	goredis "github.com/redis/go-redis/v9"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
+	locationv1 "github.com/Yulian302/deliverit/gen/deliverit/location/v1"
 	"github.com/Yulian302/deliverit/services/location/internal/positions"
 )
 
@@ -23,7 +27,7 @@ func at(id uuid.UUID, seq int64) positions.Position {
 
 func save(t *testing.T, s *positions.RedisStore, p positions.Position, seen time.Time) bool {
 	t.Helper()
-	ok, err := s.Save(context.Background(), p, seen)
+	ok, err := s.Save(context.Background(), p, seen, seen)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +86,7 @@ func TestStore_RacingWritersKeepHighestSeq(t *testing.T) {
 	for w := range 20 {
 		wg.Go(func() {
 			for _, n := range seqs[w*10 : w*10+10] {
-				ok, err := s.Save(context.Background(), at(id, int64(n+1)), now)
+				ok, err := s.Save(context.Background(), at(id, int64(n+1)), now, now)
 				if err != nil {
 					t.Error(err)
 					return
@@ -128,3 +132,164 @@ func TestStore_GeoIndexAndLastSeen(t *testing.T) {
 		t.Errorf("last-seen score %v (%v); want %d", score, err, seen.UnixMilli())
 	}
 }
+
+// listen subscribes to channels and returns the subscription's messages,
+// once Redis has confirmed it (a publish before that would be missed).
+func listen(t *testing.T, channels ...string) <-chan *goredis.Message {
+	t.Helper()
+	sub := rdb.Subscribe(context.Background(), channels...)
+	t.Cleanup(func() { _ = sub.Close() })
+	for range channels {
+		if _, err := sub.Receive(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return sub.Channel()
+}
+
+// received collects what arrives on ch within d.
+func received(t *testing.T, ch <-chan *goredis.Message, d time.Duration) []*locationv1.CourierPosition {
+	t.Helper()
+	var got []*locationv1.CourierPosition
+	deadline := time.After(d)
+	for {
+		select {
+		case m := <-ch:
+			var cp locationv1.CourierPosition
+			if err := proto.Unmarshal([]byte(m.Payload), &cp); err != nil {
+				t.Fatalf("payload on %s: %v", m.Channel, err)
+			}
+			got = append(got, &cp)
+		case <-deadline:
+			return got
+		}
+	}
+}
+
+func saveAt(t *testing.T, s *positions.RedisStore, p positions.Position, seen, now time.Time) bool {
+	t.Helper()
+	ok, err := s.Save(context.Background(), p, seen, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ok
+}
+
+func TestStore_PublishesThrottledOnLocationClock(t *testing.T) {
+	s, id := positions.NewRedisStore(rdb), uuid.New()
+	courierCh := listen(t, positions.CourierChannel(id))
+	opsCh := listen(t, positions.OpsChannel)
+	t0 := now.Truncate(time.Millisecond)
+
+	saveAt(t, s, at(id, 1), t0, t0)
+	saveAt(t, s, at(id, 2), t0, t0.Add(400*time.Millisecond))   // < 1s: throttled
+	saveAt(t, s, at(id, 3), t0, t0.Add(positions.PublishEvery)) // 1s: published
+	if saveAt(t, s, at(id, 2), t0, t0.Add(10*time.Second)) {
+		t.Fatal("stale point applied")
+	}
+
+	got := received(t, courierCh, 300*time.Millisecond)
+	if len(got) != 2 || got[0].GetSeq() != 1 || got[1].GetSeq() != 3 {
+		t.Fatalf("courier channel got %v; want seq 1 and 3 (2 throttled, stale never published)", got)
+	}
+	want := &locationv1.CourierPosition{
+		CourierId: id.String(), Lat: at(id, 1).Lat, Lng: 30.5, Seq: 1,
+		Ts: timestamppbOf(now.Truncate(time.Millisecond)), LastSeen: timestamppbOf(t0),
+	}
+	if !proto.Equal(got[0], want) {
+		t.Errorf("published %v; want %v", got[0], want)
+	}
+	var ops []*locationv1.CourierPosition
+	for _, cp := range received(t, opsCh, 100*time.Millisecond) {
+		if cp.GetCourierId() == id.String() { // other tests publish to pos.ops too
+			ops = append(ops, cp)
+		}
+	}
+	if len(ops) != 1 || ops[0].GetSeq() != 1 {
+		t.Errorf("ops channel got %v; want only seq 1 (every %v)", ops, positions.OpsPublishEvery)
+	}
+
+	// The throttle fields don't confuse Get.
+	if p, _ := stored(t, s, id); p.Seq != 3 {
+		t.Errorf("stored seq %d; want 3", p.Seq)
+	}
+}
+
+// After an outage Location replays a backlog: the points' receive times are
+// seconds apart, but they're handled within one Location second, so only
+// one reaches the live channel.
+func TestStore_BacklogReplayPublishesOnce(t *testing.T) {
+	s, id := positions.NewRedisStore(rdb), uuid.New()
+	ch := listen(t, positions.CourierChannel(id))
+	t0 := now.Truncate(time.Millisecond)
+	for i := range 10 {
+		saveAt(t, s, at(id, int64(i+1)), t0.Add(time.Duration(i)*3*time.Second), t0.Add(time.Duration(i)*time.Millisecond))
+	}
+	if got := received(t, ch, 300*time.Millisecond); len(got) != 1 {
+		t.Fatalf("published %d messages; want 1", len(got))
+	}
+}
+
+// north returns the point m metres north of (lat, lng).
+func north(lat, lng, m float64) (float64, float64) {
+	return lat + m/111_195, lng
+}
+
+func TestStore_NearbyLiveNearestFirstExact(t *testing.T) {
+	s := positions.NewRedisStore(rdb)
+	const lat, lng = -33.8688, 151.2093 // a city no other test uses
+	t0 := now.Truncate(time.Millisecond)
+	place := func(m float64, seen time.Time) uuid.UUID {
+		id := uuid.New()
+		la, lo := north(lat, lng, m)
+		saveAt(t, s, positions.Position{CourierID: id, Lat: la, Lng: lo, Seq: 1, TS: t0}, seen, seen)
+		return id
+	}
+	far := place(600, t0)
+	near := place(100, t0)
+	place(3000, t0)                   // outside 1 km
+	place(50, t0.Add(-2*time.Minute)) // nearest, but not live
+
+	cs, err := s.Nearby(context.Background(), positions.NearbyQuery{Lat: lat, Lng: lng, RadiusM: 1000, Limit: 20}, t0.Add(-positions.LiveWindow))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cs) != 2 || cs[0].Position.CourierID != near || cs[1].Position.CourierID != far {
+		t.Fatalf("Nearby = %+v; want %s (100 m) then %s (600 m)", cs, near, far)
+	}
+	wantLat, _ := north(lat, lng, 100)
+	c := cs[0]
+	if c.Position.Lat != wantLat || c.Position.Lng != lng || c.Position.Seq != 1 || !c.Position.TS.Equal(t0) || !c.LastSeen.Equal(t0) {
+		t.Errorf("nearest = %+v; want the exact stored point (from the hash, not GEO's rounded one)", c)
+	}
+	if math.Abs(c.DistanceM-100) > 1 || math.Abs(cs[1].DistanceM-600) > 3 {
+		t.Errorf("distances %v, %v; want ~100, ~600", c.DistanceM, cs[1].DistanceM)
+	}
+
+	one, err := s.Nearby(context.Background(), positions.NearbyQuery{Lat: lat, Lng: lng, RadiusM: 1000, Limit: 1}, t0.Add(-positions.LiveWindow))
+	if err != nil || len(one) != 1 || one[0].Position.CourierID != near {
+		t.Fatalf("limit 1: %+v, %v; want only %s", one, err, near)
+	}
+}
+
+// Stale couriers closer than a live one must not use up the limit.
+func TestStore_NearbyStaleDontCrowdOutLive(t *testing.T) {
+	s := positions.NewRedisStore(rdb)
+	const lat, lng = 40.4168, -3.7038 // another city of its own
+	t0 := now.Truncate(time.Millisecond)
+	for i := range 3 {
+		la, lo := north(lat, lng, float64(10+i*10))
+		old := t0.Add(-10 * time.Minute)
+		saveAt(t, s, positions.Position{CourierID: uuid.New(), Lat: la, Lng: lo, Seq: 1, TS: old}, old, old)
+	}
+	live := uuid.New()
+	la, lo := north(lat, lng, 500)
+	saveAt(t, s, positions.Position{CourierID: live, Lat: la, Lng: lo, Seq: 1, TS: t0}, t0, t0)
+
+	cs, err := s.Nearby(context.Background(), positions.NearbyQuery{Lat: lat, Lng: lng, RadiusM: 1000, Limit: 1}, t0.Add(-positions.LiveWindow))
+	if err != nil || len(cs) != 1 || cs[0].Position.CourierID != live {
+		t.Fatalf("Nearby = %+v, %v; want only the live %s", cs, err, live)
+	}
+}
+
+func timestamppbOf(t time.Time) *timestamppb.Timestamp { return timestamppb.New(t) }

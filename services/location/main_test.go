@@ -2,9 +2,19 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/google/uuid"
+
+	locationv1 "github.com/Yulian302/deliverit/gen/deliverit/location/v1"
+	"github.com/Yulian302/deliverit/gen/deliverit/location/v1/locationv1connect"
 )
 
 func setEnv(t *testing.T) {
@@ -45,4 +55,70 @@ func TestLocation_KafkaInitNeedsNoRedis(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "KAFKA_BROKERS") || strings.Contains(err.Error(), "REDIS_URL") {
 		t.Fatalf("err = %v; want only KAFKA_BROKERS missing", err)
 	}
+}
+
+// The RPC route is mounted: with Redis down, GetPosition answers
+// Unavailable (an unmounted route would be a 404, Unimplemented).
+func TestLocation_ServesLocationService(t *testing.T) {
+	setEnv(t)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	t.Setenv("HTTP_ADDR", addr)
+	t.Setenv("REDIS_URL", "redis://"+brokenRedis(t)+"/0")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- start(ctx, nil, io.Discard) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("start = %v; want nil on shutdown", err)
+		}
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		res, err := http.Get("http://" + addr + "/livez")
+		if err == nil {
+			_ = res.Body.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Location not listening after 5s: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	c := locationv1connect.NewLocationServiceClient(http.DefaultClient, "http://"+addr)
+	_, err = c.GetPosition(ctx, &locationv1.GetPositionRequest{CourierId: uuid.NewString()})
+	var ce *connect.Error
+	if !errors.As(err, &ce) || ce.Code() != connect.CodeUnavailable || !strings.Contains(ce.Message(), "positions store") {
+		t.Fatalf("GetPosition = %v; want the handler's Unavailable (Redis is down)", err)
+	}
+}
+
+// brokenRedis is a "Redis" that hangs up on every connection: a store that
+// fails at once, wherever the test runs (a closed port may refuse or time
+// out depending on the machine).
+func brokenRedis(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	return l.Addr().String()
 }

@@ -1,6 +1,7 @@
 // Command location runs the Location service: couriers' latest positions.
 //
-//	location              serve: GPS ingest from Kafka into Redis, /livez, /readyz
+//	location              serve: GPS ingest from Kafka into Redis, the
+//	                      LocationService RPC, /livez, /readyz
 //	location kafka-init   create Location's Kafka topics, exit
 //	location healthcheck  exit 0 if this container's Location is ready (Docker HEALTHCHECK)
 //
@@ -155,8 +156,13 @@ func serve(ctx context.Context, cfg settings, log *slog.Logger) (err error) {
 	}()
 	defer func() { stopIngest(); <-ingDone }()
 
-	// Only the probes for now; the LocationService RPC comes in task 3.
-	handler := httpx.Chain(http.NotFoundHandler(), httpx.RequestID, httpx.Recover(log))
+	path, rpc, err := positions.Route(svc, log)
+	if err != nil {
+		return err
+	}
+	mux := http.NewServeMux()
+	mux.Handle(path, rpc)
+	handler := httpx.Chain(mux, httpx.RequestID, httpx.Recover(log))
 	srv := httpx.NewServer(cfg.HTTPAddr, health.WithProbes(hc, handler))
 	return run.ServeHTTP(ctx, log, srv, hc, cfg.ShutdownGrace)
 }
