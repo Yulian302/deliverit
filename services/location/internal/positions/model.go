@@ -92,3 +92,51 @@ func (r Result) String() string {
 	}
 	return fmt.Sprintf("Result(%d)", int(r))
 }
+
+// LiveWindow is how recently a courier's GPS must have arrived for them to
+// count as live: SPEC §7.5's "lost" threshold. NearbyCouriers skips the rest.
+const LiveWindow = 90 * time.Second
+
+// Limits on a NearbyQuery.
+const (
+	// MaxRadiusM bounds a search: Dispatch steps 1 → 2 → 4 km, so 50 km is
+	// only ever a mistake.
+	MaxRadiusM = 50_000
+	// DefaultNearbyLimit replaces a zero Limit; MaxNearbyLimit caps it.
+	DefaultNearbyLimit = 20
+	MaxNearbyLimit     = 100
+)
+
+// NearbyQuery asks for the couriers within RadiusM metres of (Lat, Lng),
+// nearest first, at most Limit of them.
+type NearbyQuery struct {
+	Lat, Lng, RadiusM float64
+	Limit             int
+}
+
+// Validate checks q against the limits above and sets a zero Limit to
+// DefaultNearbyLimit. Errors wrap ErrInvalid.
+func (q *NearbyQuery) Validate() error {
+	switch {
+	// "Inside" comparisons reject NaN too.
+	case !(q.Lat >= -MaxLat && q.Lat <= MaxLat) || !(q.Lng >= -180 && q.Lng <= 180):
+		return invalid("coordinates out of range: %v, %v", q.Lat, q.Lng)
+	case !(q.RadiusM > 0 && q.RadiusM <= MaxRadiusM):
+		return invalid("radius %v m not in (0, %d]", q.RadiusM, MaxRadiusM)
+	case q.Limit < 0 || q.Limit > MaxNearbyLimit:
+		return invalid("limit %d not in 0..%d", q.Limit, MaxNearbyLimit)
+	}
+	if q.Limit == 0 {
+		q.Limit = DefaultNearbyLimit
+	}
+	return nil
+}
+
+// NearbyCourier is one result of a NearbyQuery.
+type NearbyCourier struct {
+	Position Position
+	// LastSeen is when the Gateway received Position.
+	LastSeen time.Time
+	// DistanceM is the straight-line distance from the query's point.
+	DistanceM float64
+}

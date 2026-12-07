@@ -6,7 +6,7 @@
 #
 # Host ports:
 #   8080 gateway (public API)   8081 order (Connect, for debugging)
-#   8082 payment (Connect, for debugging)    8083 location (probes)
+#   8082 payment (Connect, for debugging)    8083 location (Connect, for debugging)
 #   3000 Grafana                4317/4318 OTLP (run services locally against it)
 #   5433 Postgres               6379 Redis    9094 Kafka    8090 Kafka UI
 #

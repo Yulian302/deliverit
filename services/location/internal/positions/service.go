@@ -12,11 +12,15 @@ import (
 //
 //   - Save is atomic per courier, also across Location instances: it stores
 //     p (and seenAt as the courier's last-seen time) only if p.Seq is above
-//     the stored seq, and reports whether it did.
+//     the stored seq, and reports whether it did. A stored point is also
+//     published to the live channels, throttled on now (Location's clock).
 //   - Get returns found = false for a courier never seen.
+//   - Nearby returns the couriers matching q that were seen at or after
+//     seenSince, nearest first, at most q.Limit; q is already validated.
 type Store interface {
-	Save(ctx context.Context, p Position, seenAt time.Time) (applied bool, err error)
+	Save(ctx context.Context, p Position, seenAt, now time.Time) (applied bool, err error)
 	Get(ctx context.Context, courierID uuid.UUID) (p Position, lastSeen time.Time, found bool, err error)
+	Nearby(ctx context.Context, q NearbyQuery, seenSince time.Time) ([]NearbyCourier, error)
 }
 
 // Service holds the position rules. It knows nothing about Kafka or Redis.
@@ -46,7 +50,7 @@ func (s *Service) Ingest(ctx context.Context, p Position, receivedAt time.Time) 
 	if receivedAt.IsZero() {
 		receivedAt = now
 	}
-	applied, err := s.store.Save(ctx, p, receivedAt)
+	applied, err := s.store.Save(ctx, p, receivedAt, now)
 	if err != nil {
 		return 0, fmt.Errorf("save position of %s: %w", p.CourierID, err)
 	}
@@ -54,4 +58,27 @@ func (s *Service) Ingest(ctx context.Context, p Position, receivedAt time.Time) 
 		return Stale, nil
 	}
 	return Applied, nil
+}
+
+// Nearby returns the live couriers (seen within LiveWindow) matching q,
+// nearest first. An invalid q returns an error wrapping ErrInvalid.
+func (s *Service) Nearby(ctx context.Context, q NearbyQuery) ([]NearbyCourier, error) {
+	if err := q.Validate(); err != nil {
+		return nil, err
+	}
+	cs, err := s.store.Nearby(ctx, q, s.now().Add(-LiveWindow))
+	if err != nil {
+		return nil, fmt.Errorf("nearby couriers: %w", err)
+	}
+	return cs, nil
+}
+
+// Position returns the courier's latest stored position and when it was
+// received, however old; found is false for a courier never seen.
+func (s *Service) Position(ctx context.Context, courierID uuid.UUID) (p Position, lastSeen time.Time, found bool, err error) {
+	p, lastSeen, found, err = s.store.Get(ctx, courierID)
+	if err != nil {
+		return Position{}, time.Time{}, false, fmt.Errorf("position of %s: %w", courierID, err)
+	}
+	return p, lastSeen, found, nil
 }

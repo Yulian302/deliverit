@@ -1,0 +1,76 @@
+syntax = "proto3";
+
+// Location service's internal RPC API and its live position message
+// (SPEC §6, §10). Called by Dispatch (NearbyCouriers) and the Gateway
+// (GetPosition) over Connect-RPC; never exposed to browsers.
+//
+// CourierPosition is also the payload of the Redis Pub/Sub channels
+// pos.courier.<courier_id> (at most 1/s per courier) and pos.ops (sampled),
+// encoded as protobuf binary.
+//
+// Compatibility rules (checked by `buf breaking`): never reuse or renumber a
+// field, never change a field's type; add new fields with new numbers.
+package deliverit.location.v1;
+
+option go_package = "github.com/Yulian302/deliverit/gen/deliverit/location/v1;locationv1";
+
+import "google/protobuf/timestamp.proto";
+
+service LocationService {
+  // NearbyCouriers returns couriers within radius_m of (lat, lng), nearest
+  // first, at most limit of them. Only couriers whose GPS arrived within the
+  // last 90s are returned; whether they are free is Dispatch's business.
+  // Errors: INVALID_ARGUMENT for coordinates out of range (lat within
+  // ±85.05112878, lng within ±180), radius_m outside (0, 50000] or limit
+  // outside 0..100 (0 means 20); UNAVAILABLE when the store is down.
+  rpc NearbyCouriers(NearbyCouriersRequest) returns (NearbyCouriersResponse);
+  // GetPosition returns the courier's latest stored position, however old:
+  // last_seen tells the caller. Errors: INVALID_ARGUMENT for a bad
+  // courier_id; NOT_FOUND for a courier never seen; UNAVAILABLE when the
+  // store is down.
+  rpc GetPosition(GetPositionRequest) returns (GetPositionResponse);
+}
+
+// A courier's latest stored GPS point.
+message CourierPosition {
+  // UUID of the courier.
+  string courier_id = 1;
+  // Degrees, as the device sent them.
+  double lat = 2;
+  double lng = 3;
+  // The point's per-courier sequence number.
+  int64 seq = 4;
+  // When the device took the reading (device clock).
+  google.protobuf.Timestamp ts = 5;
+  // When the Gateway received the point (Gateway clock).
+  google.protobuf.Timestamp last_seen = 6;
+}
+
+message NearbyCouriersRequest {
+  double lat = 1;
+  double lng = 2;
+  // Search radius in metres, 0 < radius_m ≤ 50000.
+  double radius_m = 3;
+  // Most couriers to return, 0..100; 0 means 20.
+  int32 limit = 4;
+}
+
+message NearbyCouriersResponse {
+  // Nearest first.
+  repeated NearbyCourier couriers = 1;
+}
+
+message NearbyCourier {
+  CourierPosition position = 1;
+  // Straight-line distance from the request's point, in metres.
+  double distance_m = 2;
+}
+
+message GetPositionRequest {
+  // UUID of the courier.
+  string courier_id = 1;
+}
+
+message GetPositionResponse {
+  CourierPosition position = 1;
+}

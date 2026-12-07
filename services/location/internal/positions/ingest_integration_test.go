@@ -60,6 +60,7 @@ func TestIngester_EndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	live := listen(t, positions.CourierChannel(b))
 	svc := positions.NewService(positions.NewRedisStore(rdb), time.Now)
 	ing, err := positions.NewIngester(brokers, svc, discard, positions.IngestOptions{})
 	if err != nil {
@@ -85,6 +86,11 @@ func TestIngester_EndToEnd(t *testing.T) {
 		if time.Since(seen) > time.Minute {
 			t.Errorf("last seen %v; want the record's timestamp (just now)", seen)
 		}
+	}
+
+	// A stored point reaches the live channel.
+	if got := received(t, live, 500*time.Millisecond); len(got) != 1 || got[0].GetSeq() != 9 {
+		t.Errorf("pos.courier.%s got %v; want seq 9 once", b, got)
 	}
 
 	cancel()
