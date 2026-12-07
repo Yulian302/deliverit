@@ -26,10 +26,3 @@ sql:
       go:
         <<: *go
         out: internal/ordering/dbgen
-  - engine: postgresql
-    queries: db/queries/outbox.sql
-    schema: db/migrations
-    gen:
-      go:
-        <<: *go
-        out: internal/outbox/dbgen

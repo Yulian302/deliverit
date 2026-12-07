@@ -37,6 +37,7 @@ import (
 	"github.com/Yulian302/deliverit/platform/kafka"
 	"github.com/Yulian302/deliverit/platform/logging"
 	platformoutbox "github.com/Yulian302/deliverit/platform/outbox"
+	"github.com/Yulian302/deliverit/platform/outbox/pgoutbox"
 	"github.com/Yulian302/deliverit/platform/pg"
 	"github.com/Yulian302/deliverit/platform/rpcx"
 	"github.com/Yulian302/deliverit/platform/run"
@@ -44,7 +45,6 @@ import (
 	"github.com/Yulian302/deliverit/services/order/db/migrations"
 	"github.com/Yulian302/deliverit/services/order/internal/catalog"
 	"github.com/Yulian302/deliverit/services/order/internal/ordering"
-	"github.com/Yulian302/deliverit/services/order/internal/outbox"
 	"github.com/Yulian302/deliverit/services/order/internal/payment"
 )
 
@@ -103,6 +103,10 @@ var topics = []kafka.Topic{
 	{Name: ordering.TopicOrderEvents, Partitions: 6, Retention: 7 * 24 * time.Hour},
 	{Name: ordering.TopicOrderEvents + ".dlq", Partitions: 1, Retention: 30 * 24 * time.Hour},
 }
+
+// relayLockKey is the advisory lock that makes Order's outbox relay a
+// singleton per database ("order1" in ASCII).
+const relayLockKey int64 = 0x6f7264657231
 
 // telemetryFlushTimeout bounds how long exit waits for the last spans.
 const telemetryFlushTimeout = 5 * time.Second
@@ -191,7 +195,7 @@ func serve(ctx context.Context, cfg settings, log *slog.Logger) (err error) {
 		return err
 	}
 	defer client.Close()
-	relay := platformoutbox.NewRelay(outbox.NewStore(pool, outbox.RelayLockKey), client, log,
+	relay := platformoutbox.NewRelay(pgoutbox.NewStore(pool, relayLockKey), client, log,
 		platformoutbox.Options{PollInterval: cfg.OutboxPollInterval, BatchSize: cfg.OutboxBatchSize})
 	relayCtx, stopRelay := context.WithCancel(ctx)
 	relayDone := make(chan struct{})

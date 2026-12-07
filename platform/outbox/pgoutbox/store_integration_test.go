@@ -1,6 +1,6 @@
 //go:build integration
 
-package outbox_test
+package pgoutbox_test
 
 import (
 	"context"
@@ -16,45 +16,62 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/testcontainers/testcontainers-go"
-	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/Yulian302/deliverit/platform/kafka"
 	"github.com/Yulian302/deliverit/platform/kafka/kafkatest"
 	platformoutbox "github.com/Yulian302/deliverit/platform/outbox"
+	"github.com/Yulian302/deliverit/platform/outbox/pgoutbox"
 	"github.com/Yulian302/deliverit/platform/pg"
-	"github.com/Yulian302/deliverit/services/order/db/migrations"
-	"github.com/Yulian302/deliverit/services/order/internal/outbox"
+	"github.com/Yulian302/deliverit/platform/pg/pgtest"
 )
+
+// schema is the outbox table this package expects (see the package doc);
+// each service's migrations create the same one.
+const schema = `
+CREATE TABLE outbox (
+    id         bigserial   PRIMARY KEY,
+    event_id   uuid        NOT NULL UNIQUE,
+    topic      text        NOT NULL,
+    key        text        NOT NULL,
+    event_type text        NOT NULL,
+    payload    bytea       NOT NULL,
+    headers    jsonb       NOT NULL DEFAULT '{}',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    sent_at    timestamptz
+);
+CREATE INDEX outbox_unsent_idx ON outbox (id) WHERE sent_at IS NULL;`
+
+// relayLockKey is any key: the test database has one relay per test.
+const relayLockKey = 1
 
 var dsn string
 
 func TestMain(m *testing.M) {
 	ctx := context.Background()
-	ctr, err := postgres.Run(ctx, "postgres:17-alpine",
-		postgres.WithDatabase("order"), postgres.WithUsername("order"), postgres.WithPassword("order"),
-		postgres.BasicWaitStrategies(),
-	)
-	if err != nil {
-		log.Fatalf("start postgres: %v", err)
-	}
-	if dsn, err = ctr.ConnectionString(ctx, "sslmode=disable"); err != nil {
+	var stop func()
+	var err error
+	if dsn, stop, err = pgtest.Start(ctx); err != nil {
 		log.Fatal(err)
 	}
-	if err := pg.Migrate(ctx, dsn, migrations.FS); err != nil {
-		log.Fatalf("migrate: %v", err)
+	p, err := pg.Connect(ctx, dsn)
+	if err != nil {
+		log.Fatal(err)
 	}
+	if _, err := p.Exec(ctx, schema); err != nil {
+		log.Fatalf("create outbox: %v", err)
+	}
+	p.Close()
 	code := m.Run()
-	_ = testcontainers.TerminateContainer(ctr)
+	stop()
 	os.Exit(code)
 }
 
 var discard = slog.New(slog.NewTextHandler(io.Discard, nil))
 
-// newPool is a fresh pool on the shared database: one per simulated Order
-// instance. The outbox is emptied so each test starts clean.
+// newPool is a fresh pool on the shared database: one per simulated service
+// instance.
 func newPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	p, err := pg.Connect(context.Background(), dsn)
@@ -75,7 +92,7 @@ func cleanOutbox(t *testing.T, p *pgxpool.Pool) {
 // write inserts one outbox row outside any business transaction.
 func write(t *testing.T, p *pgxpool.Pool, topic, key, value string) {
 	t.Helper()
-	if err := outbox.Write(context.Background(), p, uuid.Must(uuid.NewV7()), topic, key, "test.event", []byte(value)); err != nil {
+	if err := pgoutbox.Write(context.Background(), p, uuid.Must(uuid.NewV7()), topic, key, "test.event", []byte(value)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -95,7 +112,7 @@ func TestStore_PublishMarksSent(t *testing.T) {
 	for i := range 3 {
 		write(t, p, "t", "k", fmt.Sprint(i))
 	}
-	store := outbox.NewStore(p, 1)
+	store := pgoutbox.NewStore(p, 1)
 
 	var got []platformoutbox.Message
 	n, err := store.Publish(context.Background(), 10, func(_ context.Context, ms []platformoutbox.Message) error {
@@ -125,7 +142,7 @@ func TestStore_PublishRollsBackOnSendError(t *testing.T) {
 	p := newPool(t)
 	cleanOutbox(t, p)
 	write(t, p, "t", "k", "x")
-	_, err := outbox.NewStore(p, 1).Publish(context.Background(), 10, func(context.Context, []platformoutbox.Message) error {
+	_, err := pgoutbox.NewStore(p, 1).Publish(context.Background(), 10, func(context.Context, []platformoutbox.Message) error {
 		return errors.New("kafka down")
 	})
 	if err == nil {
@@ -138,7 +155,7 @@ func TestStore_PublishRollsBackOnSendError(t *testing.T) {
 
 // --- relay against real Kafka ---
 
-const topic = "orders.events"
+const topic = "test.events"
 
 func kafkaWithTopic(t *testing.T) []string {
 	t.Helper()
@@ -163,7 +180,7 @@ func startRelay(t *testing.T, p *pgxpool.Pool, brokers []string) (stop func()) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	relay := platformoutbox.NewRelay(outbox.NewStore(p, outbox.RelayLockKey), client, discard,
+	relay := platformoutbox.NewRelay(pgoutbox.NewStore(p, relayLockKey), client, discard,
 		platformoutbox.Options{PollInterval: 20 * time.Millisecond})
 	go func() { _ = relay.Run(ctx); close(done) }()
 	var once sync.Once

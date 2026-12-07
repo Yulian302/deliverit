@@ -19,8 +19,8 @@ import (
 	"github.com/Yulian302/deliverit/platform/kafka"
 	"github.com/Yulian302/deliverit/platform/kafka/kafkatest"
 	platformoutbox "github.com/Yulian302/deliverit/platform/outbox"
+	"github.com/Yulian302/deliverit/platform/outbox/pgoutbox"
 	"github.com/Yulian302/deliverit/services/order/internal/ordering"
-	"github.com/Yulian302/deliverit/services/order/internal/outbox"
 )
 
 // handle runs the worker on ev the way the consumer does: inside the inbox
@@ -209,7 +209,7 @@ func TestWorker_EndToEnd(t *testing.T) {
 	}}
 	ok := placeOrder(t, time.Now())
 
-	relay := platformoutbox.NewRelay(outbox.NewStore(pool, outbox.RelayLockKey), cl, discard,
+	relay := platformoutbox.NewRelay(pgoutbox.NewStore(pool, 1), cl, discard,
 		platformoutbox.Options{PollInterval: 50 * time.Millisecond})
 	go func() { _ = relay.Run(ctx) }()
 	c, _ := newTestClient(f, ClientOptions{})
