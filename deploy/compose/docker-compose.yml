@@ -209,9 +209,22 @@ services:
       payment-migrate: { condition: service_completed_successfully }
       otel-lgtm: { condition: service_started }
 
+  location-migrate:
+    # One-shot: applies Location's migrations (liveness, outbox), then exits.
+    build: { context: ../.., args: { SERVICE: location } }
+    image: deliverit/location:dev
+    command: ["migrate"]
+    environment:
+      <<: *go-env
+      SERVICE_NAME: location-migrate
+      DATABASE_URL: postgres://location_svc:location_svc@postgres:5432/location_db?sslmode=disable
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
   location-kafka-init:
-    # One-shot: creates Location's Kafka topic (courier.gps, 1h retention),
-    # then exits.
+    # One-shot: creates Location's Kafka topics (courier.gps, 1h retention;
+    # couriers.events, 7 days), then exits.
     build: { context: ../.., args: { SERVICE: location } }
     image: deliverit/location:dev
     command: ["kafka-init"]
@@ -225,7 +238,7 @@ services:
 
   location:
     <<: *go-service
-    # Same image as location-kafka-init; the second build is a cache hit.
+    # Same image as location-migrate; the other builds are cache hits.
     build: { context: ../.., args: { SERVICE: location } }
     image: deliverit/location:dev
     environment:
@@ -234,11 +247,15 @@ services:
       HTTP_ADDR: :8083
       REDIS_URL: redis://redis:6379/0
       KAFKA_BROKERS: kafka:9092
+      DATABASE_URL: postgres://location_svc:location_svc@postgres:5432/location_db?sslmode=disable
     ports: ["8083:8083"]
     depends_on:
       # Redis going down later is fine: /readyz reports it and each GPS
-      # point is retried until Redis is back.
+      # point is retried until Redis is back. Postgres going down only
+      # pauses liveness: the sweeper and the relay retry.
       redis: { condition: service_healthy }
+      location-migrate: { condition: service_completed_successfully }
+      # couriers.events must exist before the relay publishes.
       location-kafka-init: { condition: service_completed_successfully }
       otel-lgtm: { condition: service_started }
 

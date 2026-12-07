@@ -24,6 +24,9 @@ func setEnv(t *testing.T) {
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
 	t.Setenv("REDIS_URL", "redis://127.0.0.1:1/0")
 	t.Setenv("KAFKA_BROKERS", "127.0.0.1:1")
+	// Nothing listens: the pool doesn't dial until used, and the sweeper and
+	// the relay retry in the background.
+	t.Setenv("DATABASE_URL", "postgres://location_svc:x@127.0.0.1:1/location_db?sslmode=disable&connect_timeout=1")
 }
 
 func TestLocation_UnknownModeFails(t *testing.T) {
@@ -34,8 +37,8 @@ func TestLocation_UnknownModeFails(t *testing.T) {
 	}
 }
 
-func TestLocation_ServeNeedsRedisAndKafka(t *testing.T) {
-	for _, missing := range []string{"REDIS_URL", "KAFKA_BROKERS"} {
+func TestLocation_ServeNeedsRedisKafkaAndPostgres(t *testing.T) {
+	for _, missing := range []string{"REDIS_URL", "KAFKA_BROKERS", "DATABASE_URL"} {
 		t.Run(missing, func(t *testing.T) {
 			setEnv(t)
 			t.Setenv(missing, "")
@@ -54,6 +57,17 @@ func TestLocation_KafkaInitNeedsNoRedis(t *testing.T) {
 	err := start(context.Background(), []string{"kafka-init"}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "KAFKA_BROKERS") || strings.Contains(err.Error(), "REDIS_URL") {
 		t.Fatalf("err = %v; want only KAFKA_BROKERS missing", err)
+	}
+}
+
+func TestLocation_MigrateNeedsOnlyPostgres(t *testing.T) {
+	setEnv(t)
+	t.Setenv("REDIS_URL", "")
+	t.Setenv("KAFKA_BROKERS", "")
+	t.Setenv("DATABASE_URL", "")
+	err := start(context.Background(), []string{"migrate"}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "DATABASE_URL") || strings.Contains(err.Error(), "KAFKA_BROKERS") {
+		t.Fatalf("err = %v; want only DATABASE_URL missing", err)
 	}
 }
 

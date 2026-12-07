@@ -65,6 +65,8 @@ gen:
 	$(call SQLC,services/order) generate
 	$(call SQLC,services/payment) vet
 	$(call SQLC,services/payment) generate
+	$(call SQLC,services/location) vet
+	$(call SQLC,services/location) generate
 
 ## gen-check: fail if regenerating changes or adds any file (run on a clean tree; CI runs it)
 gen-check: gen
@@ -99,9 +101,9 @@ run-order: $(ORDER_ENV)
 run-payment: $(PAYMENT_ENV)
 	$(call load-env,$(PAYMENT_ENV)) && go run ./services/payment migrate && go run ./services/payment
 
-## run-location: run Location locally with services/location/.env (creates its topic first)
+## run-location: run Location locally with services/location/.env (migrates and creates its topics first)
 run-location: $(LOCATION_ENV)
-	$(call load-env,$(LOCATION_ENV)) && go run ./services/location kafka-init && go run ./services/location
+	$(call load-env,$(LOCATION_ENV)) && go run ./services/location migrate && go run ./services/location kafka-init && go run ./services/location
 
 ## migrate: apply Order's migrations using services/order/.env
 migrate: $(ORDER_ENV)

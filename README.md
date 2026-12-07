@@ -51,7 +51,7 @@ curl -s -H "Authorization: Bearer $token" http://localhost:8080/v1/auth/me | jq
 | Gateway (public API) | http://localhost:8080 |
 | Order (Connect, for debugging) | http://localhost:8081 |
 | Payment (Connect, for debugging) | http://localhost:8082 |
-| Location (Connect: `NearbyCouriers`, `GetPosition`) | http://localhost:8083 |
+| Location (Connect: `NearbyCouriers`, `GetPosition`; emits `courier.online` / `courier.offline`) | http://localhost:8083 |
 | Grafana (traces, logs, metrics) | http://localhost:3000 |
 | Kafka UI | http://localhost:8090 |
 | OTLP gRPC / HTTP (for services run locally) | localhost:4317 / localhost:4318 |
@@ -87,15 +87,15 @@ The first run creates each service's `.env` from its committed `.env.example`. `
 
 | Path | Contents |
 |---|---|
-| [services/](services/) | Deployable services: `gateway` (public HTTP API), `order` (catalog, orders, outbox relay, payment worker) and `payment` (mock payment provider) and `location` (courier positions: GPS ingest, live fan-out over Redis Pub/Sub, `NearbyCouriers` / `GetPosition` RPCs) |
-| [platform/](platform/) | Shared building blocks: config, logging, telemetry, health, HTTP server, RPC, Postgres, Redis, Kafka, outbox relay, consumer with inbox |
+| [services/](services/) | Deployable services: `gateway` (public HTTP API), `order` (catalog, orders, outbox relay, payment worker) and `payment` (mock payment provider) and `location` (courier positions: GPS ingest, live fan-out over Redis Pub/Sub, `NearbyCouriers` / `GetPosition` RPCs, courier liveness published to `couriers.events`) |
+| [platform/](platform/) | Shared building blocks: config, logging, telemetry, health, HTTP server, RPC, Postgres (with a single-holder advisory lock), Redis, Kafka, outbox relay and its Postgres store, consumer with inbox |
 | [proto/](proto/) | Protobuf contracts between services |
 | [gen/](gen/) | Code generated from `proto/` (committed; checked by `make gen-check`) |
 | [api/](api/) | OpenAPI description of the public HTTP API |
 | [deploy/](deploy/) | Docker Compose stack for local runs |
 | [scripts/](scripts/) | End-to-end smoke test |
 | [tools/](tools/) | Pinned dev tools (buf, protoc plugins, goose) in their own Go module |
-| [docs/](docs/) | Design spec and implementation plans |
+| [docs/](docs/) | Design spec, [architecture diagrams](docs/architecture/README.md) and implementation plans |
 
 ## Milestones
 
@@ -105,7 +105,7 @@ The MVP is built in thin vertical slices. Each one runs end to end before the ne
 |---|---|---|
 | 1 | Walking skeleton | ✅ Done |
 | 2 | Place order + payment: idempotency keys, outbox → Kafka, async payment, circuit breaker | ✅ Done |
-| 3 | Courier location: GPS ingest, Redis GEO, live fan-out | Next |
+| 3 | Courier location: GPS ingest, Redis GEO, live fan-out, liveness | In progress (4 of 5 tasks) |
 | 4 | Simulator + ops map | Planned |
 | 5 | Dispatch: offers with expiry, atomic accept, leader lease | Planned |
 | 6 | Web app: customer, restaurant and courier views | Planned |

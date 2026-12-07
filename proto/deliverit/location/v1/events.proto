@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+// Events Location publishes on the Kafka topic couriers.events (key =
+// courier ID), each wrapped in a deliverit.events.v1.Envelope whose
+// aggregate_id is the courier ID and aggregate_version counts the events
+// emitted for that courier (1, 2, 3...). They report liveness only, whether
+// GPS is arriving (SPEC §7.5); whether a courier is available is Dispatch's
+// business. Same compatibility rules as location.proto.
+package deliverit.location.v1;
+
+option go_package = "github.com/Yulian302/deliverit/gen/deliverit/location/v1;locationv1";
+
+import "google/protobuf/timestamp.proto";
+
+// CourierOnline: envelope type "courier.online". GPS arrived from a courier
+// for the first time, or again after the courier was reported offline.
+message CourierOnline {
+  // UUID of the courier.
+  string courier_id = 1;
+  // When the Gateway received the courier's latest point.
+  google.protobuf.Timestamp last_seen = 2;
+}
+
+// CourierOffline: envelope type "courier.offline". No GPS from the courier
+// for 90s.
+message CourierOffline {
+  // UUID of the courier.
+  string courier_id = 1;
+  // When the Gateway received the courier's last point.
+  google.protobuf.Timestamp last_seen = 2;
+}

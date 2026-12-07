@@ -1,0 +1,19 @@
+# sqlc: generates type-safe Go from the SQL in db/queries, checked against the
+# schema built from db/migrations. Run through `make gen` (pinned Docker image).
+# The outbox table has no queries here: platform/outbox/pgoutbox owns its SQL.
+version: "2"
+sql:
+  - engine: postgresql
+    queries: db/queries/liveness.sql
+    schema: db/migrations # sqlc understands goose files and skips the Down parts
+    gen:
+      go:
+        package: dbgen
+        out: internal/liveness/dbgen
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true
+        overrides:
+          - db_type: uuid
+            go_type: github.com/google/uuid.UUID
+          - db_type: timestamptz
+            go_type: time.Time
