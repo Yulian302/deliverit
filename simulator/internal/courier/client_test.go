@@ -232,7 +232,10 @@ func TestRun_LogsInAgainAfter4001(t *testing.T) {
 	if _, err := Run(context.Background(), config(g, 3), deps(newClock(), &log)); err != nil {
 		t.Fatal(err)
 	}
-	waitFrames(t, g, 3)
+	// Both handshakes happened before Run returned. Don't wait for all 3
+	// frames: one written while the Gateway closes the socket is lost (see
+	// TestRun_ReconnectsAfter1012AndKeepsSeq), and that is not what this
+	// test is about.
 	logins, _, protos, _ := g.snapshot()
 	if logins != 2 || len(protos) != 2 || protos[1] != "bearer, tok-2" {
 		t.Fatalf("logins %d, handshakes %q; want a second login and a dial with tok-2", logins, protos)
@@ -309,5 +312,135 @@ func waitFrames(t *testing.T, g *gateway, n int) {
 			t.Fatalf("the Gateway got %d frames; want %d", len(f), n)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// events records what a run reports through Deps.OnEvent.
+type events struct {
+	mu   sync.Mutex
+	list []Event
+}
+
+func (e *events) add(ev Event) { e.mu.Lock(); defer e.mu.Unlock(); e.list = append(e.list, ev) }
+func (e *events) get() []Event {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]Event(nil), e.list...)
+}
+
+func count(list []Event, want Event) (n int) {
+	for _, e := range list {
+		if e == want {
+			n++
+		}
+	}
+	return n
+}
+
+func TestRun_GoesSilentAndComesBack(t *testing.T) {
+	g := newGateway(t)
+	closed := make(chan websocket.StatusCode, 2)
+	g.onConn = func(_ int, _ *websocket.Conn, read func() (frame, error)) {
+		for {
+			if _, err := read(); err != nil {
+				closed <- websocket.CloseStatus(err)
+				return
+			}
+		}
+	}
+	clock := newClock()
+	t0 := clock.Now()
+	cfg := config(g, 6)
+	cfg.Every = time.Second
+	cfg.Silent = func(now time.Time) bool {
+		return !now.Before(t0.Add(2*time.Second)) && now.Before(t0.Add(5*time.Second))
+	}
+	var ev events
+	d := deps(clock, &bytes.Buffer{})
+	d.OnEvent = ev.add
+	if _, err := Run(context.Background(), cfg, d); err != nil {
+		t.Fatal(err)
+	}
+	waitFrames(t, g, 6)
+	logins, dials, _, frames := g.snapshot()
+	if logins != 1 || dials != 2 {
+		t.Fatalf("logins %d, dials %d; want 1, 2 (a silence keeps the token)", logins, dials)
+	}
+	for i, f := range frames {
+		if f.Seq != 1000+int64(i) {
+			t.Fatalf("frame %d seq %d; want %d (nothing sent while silent, no seq skipped)", i, f.Seq, 1000+i)
+		}
+	}
+	if code := <-closed; code != websocket.StatusGoingAway {
+		t.Fatalf("the silenced socket closed with %v; want 1001", code)
+	}
+	resumedAt, err := time.Parse(time.RFC3339Nano, frames[2].TS)
+	if err != nil || resumedAt.Before(t0.Add(5*time.Second)) {
+		t.Fatalf("first point after the silence at %s (%v); want ≥ t0+5s", frames[2].TS, err)
+	}
+	want := []Event{
+		EventConnected, EventPointSent, EventPointSent, EventDisconnected, EventSilent, EventResumed,
+		EventConnected, EventPointSent, EventPointSent, EventPointSent, EventPointSent, EventDisconnected,
+	}
+	if got := ev.get(); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("events\n got %v\nwant %v", got, want)
+	}
+}
+
+func TestRun_EventsForRefusedLogin(t *testing.T) {
+	g := newGateway(t)
+	cfg := config(g, 3)
+	cfg.CourierID = "0193a1b1-0000-7000-8000-0000000000ff"
+	var ev events
+	d := deps(newClock(), &bytes.Buffer{})
+	d.OnEvent = ev.add
+	if _, err := Run(context.Background(), cfg, d); err == nil {
+		t.Fatal("Run succeeded; want the refused login's error")
+	}
+	if got := ev.get(); fmt.Sprint(got) != fmt.Sprint([]Event{EventError}) {
+		t.Fatalf("events %v; want [error]", got)
+	}
+}
+
+func TestRun_EventsAfter1012(t *testing.T) {
+	g := newGateway(t)
+	g.onConn = closeAfter(2, websocket.StatusServiceRestart)
+	var ev events
+	d := deps(newClock(), &bytes.Buffer{})
+	d.OnEvent = ev.add
+	if _, err := Run(context.Background(), config(g, 5), d); err != nil {
+		t.Fatal(err)
+	}
+	got := ev.get()
+	if count(got, EventConnected) != 2 || count(got, EventDisconnected) != 2 || count(got, EventError) != 1 {
+		t.Fatalf("events %v; want 2 connected, 2 disconnected, 1 error", got)
+	}
+	// The socket's end is reported first, then why it was an error.
+	for i, e := range got {
+		if e == EventError && (i == 0 || got[i-1] != EventDisconnected) {
+			t.Fatalf("events %v; want the error right after the first disconnect", got)
+		}
+	}
+	if count(got, EventPointSent) < 4 {
+		t.Fatalf("events %v; want at least 4 points sent", got)
+	}
+}
+
+func TestRun_StopDuringSilenceEndsIt(t *testing.T) {
+	g := newGateway(t)
+	g.onConn = readAll
+	cfg := config(g, 0)
+	cfg.Silent = func(time.Time) bool { return true }
+	var ev events
+	d := deps(newClock(), &bytes.Buffer{})
+	d.OnEvent = ev.add
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := Run(ctx, cfg, d); err != nil {
+		t.Fatal(err)
+	}
+	// Every silence is closed, so a counter of silent couriers ends at 0.
+	if got := ev.get(); fmt.Sprint(got) != fmt.Sprint([]Event{EventSilent, EventResumed}) {
+		t.Fatalf("events %v; want [silent resumed]", got)
 	}
 }

@@ -25,6 +25,11 @@ type Config struct {
 	Route     Route
 	Seed      uint64 // jitter seed
 	Verbose   bool   // print every point, not every 10th
+	// Silent, if set, says when the courier is out of signal: while it
+	// returns true, the socket is closed (1001) and nothing is sent. The
+	// route keeps moving and seq resumes at the next number, as a phone's
+	// would.
+	Silent func(now time.Time) bool
 }
 
 // Deps are the outside world, replaceable in tests.
@@ -33,13 +38,55 @@ type Deps struct {
 	Now   func() time.Time
 	Sleep func(ctx context.Context, d time.Duration) error
 	Log   io.Writer
+	// OnEvent, if set, is told what the courier does, from the goroutine
+	// running Run. Every EventConnected is followed by one EventDisconnected.
+	OnEvent func(Event)
+}
+
+// Event is something a courier did, for counting.
+type Event int
+
+const (
+	// EventConnected means a socket is open.
+	EventConnected Event = iota + 1
+	// EventDisconnected means that socket ended, for any reason.
+	EventDisconnected
+	// EventPointSent means one GPS point was written.
+	EventPointSent
+	// EventError means an attempt failed (login, handshake, or a socket the
+	// Gateway closed or that broke). It comes after the EventDisconnected
+	// of its socket. Going silent and stopping are not errors.
+	EventError
+	// EventSilent means a silence began (after its socket's EventDisconnected).
+	EventSilent
+	// EventResumed means the silence ended: a reconnect follows, or the
+	// run stopped during it. Every EventSilent gets one.
+	EventResumed
+)
+
+func (e Event) String() string {
+	switch e {
+	case EventConnected:
+		return "connected"
+	case EventDisconnected:
+		return "disconnected"
+	case EventPointSent:
+		return "point-sent"
+	case EventError:
+		return "error"
+	case EventSilent:
+		return "silent"
+	case EventResumed:
+		return "resumed"
+	}
+	return fmt.Sprintf("event(%d)", int(e))
 }
 
 // Result is what a run did.
 type Result struct {
 	Sent              int
 	FirstSeq, LastSeq int64
-	Reconnects        int
+	Reconnects        int // every socket after the first, a silence's included
 }
 
 // permanentError is a failure retrying can't fix (wrong user, not a courier).
@@ -49,6 +96,9 @@ func (e permanentError) Error() string { return e.err.Error() }
 func (e permanentError) Unwrap() error { return e.err }
 
 const maxBackoff = 10 * time.Second
+
+// errSilent ends a socket because a silence began.
+var errSilent = errors.New("silent")
 
 // Run logs in, streams points until cfg.Points are sent or ctx ends, and
 // reconnects whenever the socket drops: after 1012 (Gateway restarting)
@@ -68,11 +118,28 @@ func Run(ctx context.Context, cfg Config, d Deps) (res Result, err error) {
 
 	backoff := time.Second
 	for !r.done() && ctx.Err() == nil {
+		if r.silent() {
+			r.emit(EventSilent)
+			r.logf("silent\n")
+			for r.silent() {
+				if d.Sleep(ctx, cfg.Every) != nil {
+					r.emit(EventResumed) // the run is over, and so is the silence
+					return res, nil
+				}
+			}
+			r.emit(EventResumed)
+			r.logf("back\n")
+			backoff = time.Second
+		}
 		sentBefore := r.sent
 		err := r.connectAndStream(ctx)
 		if ctx.Err() != nil || r.done() {
 			return res, nil
 		}
+		if errors.Is(err, errSilent) {
+			continue
+		}
+		r.emit(EventError)
 		var perm permanentError
 		if errors.As(err, &perm) {
 			return res, perm.err
@@ -108,6 +175,14 @@ func (r *runner) logf(format string, args ...any) {
 
 func (r *runner) done() bool { return r.cfg.Points > 0 && r.sent >= r.cfg.Points }
 
+func (r *runner) silent() bool { return r.cfg.Silent != nil && r.cfg.Silent(r.d.Now()) }
+
+func (r *runner) emit(e Event) {
+	if r.d.OnEvent != nil {
+		r.d.OnEvent(e)
+	}
+}
+
 // connectAndStream logs in if needed, opens one socket and streams on it
 // until it closes. The error says why the socket ended.
 func (r *runner) connectAndStream(ctx context.Context) error {
@@ -142,7 +217,9 @@ func (r *runner) connectAndStream(ctx context.Context) error {
 		r.logf("reconnected\n")
 	}
 
+	r.emit(EventConnected)
 	code, err := r.stream(ctx, c)
+	r.emit(EventDisconnected)
 	if code == websocket.StatusCode(4001) {
 		r.token = ""
 	}
@@ -150,8 +227,9 @@ func (r *runner) connectAndStream(ctx context.Context) error {
 }
 
 // stream sends a point now and then every cfg.Every on c. It returns when
-// all points are sent or ctx ends (closing with 1000), or when the Gateway
-// closes the socket (its close code and why).
+// all points are sent or ctx ends (closing with 1000), when a silence
+// begins (closing with 1001, errSilent), or when the Gateway closes the
+// socket (its close code and why).
 func (r *runner) stream(ctx context.Context, c *websocket.Conn) (websocket.StatusCode, error) {
 	// The Gateway never sends data; reading is how a close from its side
 	// (1012, 4001) is noticed, and it answers pings. The read must not use
@@ -168,6 +246,10 @@ func (r *runner) stream(ctx context.Context, c *websocket.Conn) (websocket.Statu
 	}()
 
 	for !r.done() {
+		if r.silent() {
+			_ = c.Close(websocket.StatusGoingAway, "silent")
+			return websocket.StatusGoingAway, errSilent
+		}
 		if err := r.send(sctx, c); err != nil {
 			break
 		}
@@ -201,6 +283,7 @@ func (r *runner) send(ctx context.Context, c *websocket.Conn) error {
 		return err
 	}
 	r.sent++
+	r.emit(EventPointSent)
 	if r.cfg.Verbose || r.sent%10 == 0 {
 		r.logf("sent %d points, seq %d, at %.6f,%.6f\n", r.sent, r.seq, p.Lat, p.Lng)
 	}

@@ -1,6 +1,6 @@
 # DeliverIt architecture
 
-How the system works today (slice 2, plus slice 3's Location service: courier GPS, live positions and liveness), drawn at different levels. The design and its reasons are in [SPEC.md](../SPEC.md); these pages show what is **built**. Parts the spec plans but that don't exist yet (Dispatch, the Gateway's tracking and ops sockets, the web app, the simulator) are left out or marked *planned*.
+How the system works today (slice 2, plus slice 3's Location service: courier GPS, live positions and liveness), drawn at different levels. The design and its reasons are in [SPEC.md](../SPEC.md); these pages show what is **built**. Parts the spec plans but that don't exist yet (Dispatch, the Gateway's tracking and ops sockets, the web app) are left out or marked *planned*.
 
 | Page | What it shows |
 |---|---|
@@ -21,7 +21,7 @@ Who uses the system and what it depends on.
 %%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 flowchart LR
     customer(["Customer<br/>(curl, later the web app)"])
-    courier(["Courier<br/>(phone: for now the fake courier CLI)"])
+    courier(["Courier<br/>(phone: for now the fake courier CLI or the simulator)"])
     ops(["Developer / ops"])
     system["DeliverIt<br/>food delivery backend"]
     grafana["Grafana<br/>traces · logs · metrics"]
@@ -151,11 +151,11 @@ The modules today:
 
 | Service | Modules (`internal/`) |
 |---|---|
-| Gateway | `api` (HTTP handlers, problem+json, the courier WebSocket), `auth` (EdDSA JWT, demo users), `gps` (the `courier.gps` producer) |
+| Gateway | `api` (HTTP handlers, problem+json, the courier WebSocket), `auth` (EdDSA JWT, demo users, 1,000 generated sim couriers), `gps` (the `courier.gps` producer) |
 | Order | `catalog` (restaurants, menus), `ordering` (orders, idempotency, transitions, cancel), `payment` (Payment client, worker, sweep: authorize and void) |
 | Payment | `payments` (authorize, capture, void, chaos) |
 | Location | `positions` (GPS ingest, the Redis store and fan-out, the `LocationService` RPC), `liveness` (the sweeper, `courier_liveness`, couriers.events) |
-| Simulator (not a service) | `courier` (a fake courier: demo login, `/ws/courier`, straight-line route, reconnects). It uses only the public API; lint forbids imports from `services/`. |
+| Simulator (not a service) | `courier` (one fake courier: demo login, `/ws/courier`, a straight-line route that can bounce inside a box, reconnects, silences, events), `fleet` (runs up to 1,000 couriers with staggered starts and the `steady` / `courier-dropout` scenarios, and turns their events into OTel metrics). It uses only the public API; lint forbids imports from `services/`. |
 
 The outbox's Postgres half (`pgoutbox`) and its advisory lock (`pg.WithLock`) are in `platform/`: Order and Location use the same code, each with its own `outbox` table and lock key.
 

@@ -243,3 +243,57 @@ func TestVerifyUntil_ReturnsExpiry(t *testing.T) {
 		t.Errorf("garbage token: err = %v, want ErrInvalidToken", err)
 	}
 }
+
+const simPrefix = "0193a1b1-0000-7000-8001-"
+
+func TestFindUser_SimCouriers(t *testing.T) {
+	for _, tc := range []struct {
+		id   string
+		ok   bool
+		name string
+	}{
+		{simPrefix + "000000000001", true, "Sim courier 0001"},
+		{simPrefix + "000000001000", true, "Sim courier 1000"},
+		{simPrefix + "000000000000", false, ""}, // 0 is not a courier
+		{simPrefix + "000000001001", false, ""}, // past SimCouriers
+		{simPrefix + "00000000000a", false, ""}, // not decimal
+		{simPrefix + "0000000001", false, ""},   // too short
+		{simPrefix + "+00000000001", false, ""}, // a sign is not a digit
+	} {
+		u, ok := auth.FindUser(tc.id)
+		if ok != tc.ok {
+			t.Errorf("FindUser(%s) ok = %v, want %v", tc.id, ok, tc.ok)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		want := auth.User{ID: tc.id, Name: tc.name, Role: identity.RoleCourier}
+		if u != want {
+			t.Errorf("FindUser(%s) = %+v, want %+v", tc.id, u, want)
+		}
+	}
+}
+
+// The simulator copies this format (it may not import the Gateway):
+// simulator/internal/fleet's TestCourierID_MatchesTheGateway pins the same
+// strings.
+func TestSimCourierID(t *testing.T) {
+	for n, want := range map[int]string{1: simPrefix + "000000000001", 1000: simPrefix + "000000001000"} {
+		got := auth.SimCourierID(n)
+		if got != want {
+			t.Errorf("SimCourierID(%d) = %s, want %s", n, got, want)
+		}
+		if _, err := uuid.Parse(got); err != nil {
+			t.Errorf("SimCourierID(%d) is not a UUID: %v", n, err)
+		}
+	}
+}
+
+func TestDemoUsers_DoesNotListSimCouriers(t *testing.T) {
+	for _, u := range auth.DemoUsers() {
+		if strings.HasPrefix(u.ID, simPrefix) {
+			t.Errorf("DemoUsers lists sim courier %s", u.ID)
+		}
+	}
+}
