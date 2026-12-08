@@ -55,3 +55,32 @@ func TestRoute_JitterStaysWithinBound(t *testing.T) {
 		t.Fatal("jitter never moved the point")
 	}
 }
+
+var kyivBox = &Box{Min: LatLng{Lat: 50.40, Lng: 30.42}, Max: LatLng{Lat: 50.50, Lng: 30.64}}
+
+func TestRoute_StaysInsideBox(t *testing.T) {
+	r := Route{Start: LatLng{Lat: 50.45, Lng: 30.52}, HeadingDeg: 37, SpeedKmh: 120, Box: kyivBox}
+	for m := range 601 {
+		p := r.At(time.Duration(m)*time.Minute, nil)
+		if p.Lat < kyivBox.Min.Lat || p.Lat > kyivBox.Max.Lat || p.Lng < kyivBox.Min.Lng || p.Lng > kyivBox.Max.Lng {
+			t.Fatalf("At(%dm) = %+v; outside the box", m, p)
+		}
+	}
+}
+
+func TestRoute_BouncesOffTheTopEdge(t *testing.T) {
+	// 36 km/h = 10 m/s; the top edge is ~1113 m north of the start.
+	r := Route{Start: LatLng{Lat: 50.49, Lng: 30.52}, HeadingDeg: 0, SpeedKmh: 36, Box: kyivBox}
+	before := r.At(100*time.Second, nil)
+	if !near(before.Lat, 50.49+1000/metresPerDegLat, 1e-6) {
+		t.Fatalf("At(100s) lat = %.7f; want 1000 m north of the start", before.Lat)
+	}
+	after := r.At(150*time.Second, nil) // 1500 m: past the edge by 1500 - 0.01°
+	past := 1500 - 0.01*metresPerDegLat
+	if !near(after.Lat, 50.50-past/metresPerDegLat, 1e-6) {
+		t.Fatalf("At(150s) lat = %.7f; want %.0f m back south of the edge", after.Lat, past)
+	}
+	if before.Lng != 30.52 || after.Lng != 30.52 {
+		t.Fatalf("longitude moved: %v, %v", before.Lng, after.Lng)
+	}
+}
