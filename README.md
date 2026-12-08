@@ -4,7 +4,7 @@
 
 DeliverIt is a food-delivery platform written in Go. Customers order from restaurants, restaurants prepare the food, and the system sends a nearby courier, with live tracking on a map. It's a learning and portfolio project about production-grade distributed systems: idempotency, a transactional outbox, event-driven services, geo-matching and observability. Understanding every part matters more than adding features.
 
-**Status:** slices 1 to 3 of 8 are done. Customers can place an order (idempotently), and it gets paid asynchronously: the Order service publishes events through a transactional outbox to Kafka, and its payment worker calls a mock payment provider behind retries and a circuit breaker. A sweep reconciles payments whose outcome is unknown, and a cancelled order always has its payment voided. Couriers stream GPS over a WebSocket: the Location service keeps their live positions in Redis, answers "who is near this point?", fans positions out for live tracking, and announces when a courier goes online or offline. One request can be followed as a single trace from the Gateway, through Kafka, to the Payment service. CI runs lint, tests, generated-code drift checks, a vulnerability scan and an end-to-end smoke test.
+**Status:** slices 1 to 3 of 8 are done, and slice 4 is in progress. Customers can place an order (idempotently), and it gets paid asynchronously: the Order service publishes events through a transactional outbox to Kafka, and its payment worker calls a mock payment provider behind retries and a circuit breaker. A sweep reconciles payments whose outcome is unknown, and a cancelled order always has its payment voided. Couriers stream GPS over a WebSocket: the Location service keeps their live positions in Redis, answers "who is near this point?", fans positions out for live tracking, and announces when a courier goes online or offline. `make sim` drives up to 1,000 simulated couriers around Kyiv through the same public API. One request can be followed as a single trace from the Gateway, through Kafka, to the Payment service. CI runs lint, tests, generated-code drift checks, a vulnerability scan and an end-to-end smoke test.
 
 ![One request traced from gateway to order to Postgres](docs/img/slice1-trace.png)
 
@@ -13,7 +13,7 @@ DeliverIt is a food-delivery platform written in Go. Customers order from restau
 - Docker with Compose v2 (`docker compose`)
 - Go, at the version in [go.mod](go.mod) (to develop; not needed to run the stack)
 - `curl` and `jq` (used by `make smoke`)
-- Go, for `make smoke` too: it runs the fake courier CLI with `go run`
+- Go, for `make smoke` and `make sim` too: they run the simulator's couriers with `go run`
 
 ## Quick start
 
@@ -72,6 +72,16 @@ make gen        # regenerate protobuf (buf) and SQL (sqlc) code; commit the resu
 make gen-check  # fail if regenerating changes any file (CI runs this)
 ```
 
+Simulate couriers against the running stack (after `make up`):
+
+```bash
+make sim                                              # 100 couriers driving around Kyiv, until Ctrl-C
+make sim args="-couriers 500 -duration 5m"            # the spec's load: ~170 GPS points/s
+make sim args="-scenario courier-dropout"             # 20% lose signal for 2 min every 4 min: offline, then online again
+```
+
+Each simulated courier logs in through `POST /v1/auth/demo-login` as one of 1,000 generated demo couriers (`0193a1b1-0000-7000-8001-000000000001` to `…000000001000`), then streams GPS over `/ws/courier`, exactly like a phone. The simulator prints its totals every 10s (connected, silent, points sent, errors) and sends them to Grafana: open Explore, choose Prometheus and query `sim_points_sent_total`, `sim_couriers_connected` or `sim_errors_total`. `go run ./simulator/cmd/sim -h` lists every flag.
+
 Run a service outside Docker:
 
 ```bash
@@ -94,7 +104,7 @@ The first run creates each service's `.env` from its committed `.env.example`. `
 | [gen/](gen/) | Code generated from `proto/` (committed; checked by `make gen-check`) |
 | [api/](api/) | OpenAPI description of the public HTTP API |
 | [deploy/](deploy/) | Docker Compose stack for local runs |
-| [simulator/](simulator/) | A fake courier CLI that uses only the public API (demo login + `/ws/courier`); it grows into the load simulator in slice 4 |
+| [simulator/](simulator/) | Clients that use only the public API (demo login + `/ws/courier`): the fake courier CLI (`cmd/fakecourier`, one courier) and the courier simulator (`cmd/sim`, `make sim`: up to 1,000 couriers, scenarios `steady` and `courier-dropout`) |
 | [scripts/](scripts/) | End-to-end smoke test |
 | [tools/](tools/) | Pinned dev tools (buf, protoc plugins, goose) in their own Go module |
 | [docs/](docs/) | Design spec, [architecture diagrams](docs/architecture/README.md) and implementation plans |
@@ -108,7 +118,7 @@ The MVP is built in thin vertical slices. Each one runs end to end before the ne
 | 1 | Walking skeleton | ✅ Done |
 | 2 | Place order + payment: idempotency keys, outbox → Kafka, async payment, circuit breaker | ✅ Done |
 | 3 | Courier location: GPS ingest, Redis GEO, live fan-out, liveness | ✅ Done |
-| 4 | Simulator + ops map | Planned |
+| 4 | Simulator + ops map | 🚧 In progress: courier simulator done |
 | 5 | Dispatch: offers with expiry, atomic accept, leader lease | Planned |
 | 6 | Web app: customer, restaurant and courier views | Planned |
 | 7 | Resilience + observability pass: timeouts, rate limiting, DLQ, dashboards, SLOs | Planned |

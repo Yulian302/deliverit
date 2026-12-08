@@ -30,7 +30,7 @@ SQLC = docker run --rm -u $(shell id -u):$(shell id -g) -v $(CURDIR):/src -w /sr
 COMPOSE := docker compose -f deploy/compose/docker-compose.yml
 
 .PHONY: test test-int lint gen gen-check run-gateway run-order run-payment run-location migrate migration db-up db-down \
-	up down clean logs ps smoke
+	up down clean logs ps smoke sim
 
 ## up: build images and start the whole stack; returns once everything is healthy
 up:
@@ -55,6 +55,11 @@ ps:
 ## smoke: end-to-end check against the running stack (after `make up`)
 smoke:
 	./scripts/smoke.sh
+
+## sim: simulated couriers against the running stack (after `make up`), e.g.
+##      `make sim` or `make sim args="-couriers 500 -scenario courier-dropout"`
+sim:
+	go run ./simulator/cmd/sim $(args)
 
 ## gen: regenerate all generated code (commit the result)
 ##      protobuf contracts → gen/ (buf), SQL queries → */dbgen (sqlc, needs Docker)
