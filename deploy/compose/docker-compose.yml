@@ -273,13 +273,21 @@ services:
       KAFKA_BROKERS: kafka:9092
       # The web app's origin, allowed to open WebSockets.
       WS_ORIGIN_PATTERNS: localhost:3000
+      # Pub/Sub pos.ops, and Location's ListCouriers: the ops map's feed.
+      REDIS_URL: redis://redis:6379/0
+      LOCATION_URL: http://location:8083
     ports: ["8080:8080"]
     depends_on:
       # Started, not healthy: the Gateway copes with Order being down (503
       # problem+json), so it shouldn't wait for, or be taken down with, Order.
       order: { condition: service_started }
-      # courier.gps must exist before the first point is produced.
+      # courier.gps must exist before the first point is produced, and
+      # couriers.events before the ops feed reads it.
       location-kafka-init: { condition: service_completed_successfully }
+      # Started, not healthy, like Order: without them the ops map is empty
+      # or missing its snapshot, and everything else still works.
+      redis: { condition: service_started }
+      location: { condition: service_started }
       otel-lgtm: { condition: service_started }
 
 volumes:

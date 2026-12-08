@@ -4,7 +4,7 @@
 
 DeliverIt is a food-delivery platform written in Go. Customers order from restaurants, restaurants prepare the food, and the system sends a nearby courier, with live tracking on a map. It's a learning and portfolio project about production-grade distributed systems: idempotency, a transactional outbox, event-driven services, geo-matching and observability. Understanding every part matters more than adding features.
 
-**Status:** slices 1 to 3 of 8 are done, and slice 4 is in progress. Customers can place an order (idempotently), and it gets paid asynchronously: the Order service publishes events through a transactional outbox to Kafka, and its payment worker calls a mock payment provider behind retries and a circuit breaker. A sweep reconciles payments whose outcome is unknown, and a cancelled order always has its payment voided. Couriers stream GPS over a WebSocket: the Location service keeps their live positions in Redis, answers "who is near this point?", fans positions out for live tracking, and announces when a courier goes online or offline. `make sim` drives up to 1,000 simulated couriers around Kyiv through the same public API. One request can be followed as a single trace from the Gateway, through Kafka, to the Payment service. CI runs lint, tests, generated-code drift checks, a vulnerability scan and an end-to-end smoke test.
+**Status:** slices 1 to 3 of 8 are done, and slice 4 is in progress. Customers can place an order (idempotently), and it gets paid asynchronously: the Order service publishes events through a transactional outbox to Kafka, and its payment worker calls a mock payment provider behind retries and a circuit breaker. A sweep reconciles payments whose outcome is unknown, and a cancelled order always has its payment voided. Couriers stream GPS over a WebSocket: the Location service keeps their live positions in Redis, answers "who is near this point?", fans positions out for live tracking, and announces when a courier goes online or offline. `make sim` drives up to 1,000 simulated couriers around Kyiv through the same public API, and the Gateway's `/ws/ops` socket streams them live for the ops map. One request can be followed as a single trace from the Gateway, through Kafka, to the Payment service. CI runs lint, tests, generated-code drift checks, a vulnerability scan and an end-to-end smoke test.
 
 ![One request traced from gateway to order to Postgres](docs/img/slice1-trace.png)
 
@@ -82,6 +82,17 @@ make sim args="-scenario courier-dropout"             # 20% lose signal for 2 mi
 
 Each simulated courier logs in through `POST /v1/auth/demo-login` as one of 1,000 generated demo couriers (`0193a1b1-0000-7000-8001-000000000001` to `…000000001000`), then streams GPS over `/ws/courier`, exactly like a phone. The simulator prints its totals every 10s (connected, silent, points sent, errors) and sends them to Grafana: open Explore, choose Prometheus and query `sim_points_sent_total`, `sim_couriers_connected` or `sim_errors_total`. `go run ./simulator/cmd/sim -h` lists every flag.
 
+To watch what the ops map will draw, open http://localhost:8080/livez in a browser, then run this in its developer console (it logs in as the ops desk and prints every frame of `/ws/ops`; the format is in [api/websocket.md](api/websocket.md)):
+
+```js
+const { token } = await (await fetch("/v1/auth/demo-login", { method: "POST", headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ userId: "0193a1b1-0000-7000-8000-0000000000d1" }) })).json();
+const ws = new WebSocket("ws://localhost:8080/ws/ops", ["bearer", token]);
+ws.onmessage = (e) => console.log(JSON.parse(e.data));
+```
+
+The first frame is a snapshot of every courier seen in the last 10 minutes; then an `update` arrives every second with the positions that changed and any `courier.online` / `courier.offline` events.
+
 Run a service outside Docker:
 
 ```bash
@@ -118,7 +129,7 @@ The MVP is built in thin vertical slices. Each one runs end to end before the ne
 | 1 | Walking skeleton | ✅ Done |
 | 2 | Place order + payment: idempotency keys, outbox → Kafka, async payment, circuit breaker | ✅ Done |
 | 3 | Courier location: GPS ingest, Redis GEO, live fan-out, liveness | ✅ Done |
-| 4 | Simulator + ops map | 🚧 In progress: courier simulator done |
+| 4 | Simulator + ops map | 🚧 In progress: courier simulator and the ops socket done |
 | 5 | Dispatch: offers with expiry, atomic accept, leader lease | Planned |
 | 6 | Web app: customer, restaurant and courier views | Planned |
 | 7 | Resilience + observability pass: timeouts, rate limiting, DLQ, dashboards, SLOs | Planned |

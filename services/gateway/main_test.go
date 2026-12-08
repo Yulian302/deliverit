@@ -60,6 +60,7 @@ func startGateway(t *testing.T, orderURL string) (string, context.CancelFunc, <-
 	if os.Getenv("KAFKA_BROKERS") == "" {
 		t.Setenv("KAFKA_BROKERS", "127.0.0.1:1")
 	}
+	setUnreachableDeps(t)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -69,6 +70,19 @@ func startGateway(t *testing.T, orderURL string) (string, context.CancelFunc, <-
 	url := "http://" + addr
 	waitStatus(t, url+"/livez", http.StatusOK)
 	return url, cancel, done
+}
+
+// setUnreachableDeps points REDIS_URL and LOCATION_URL at closed ports
+// unless a test set them: both clients connect lazily, and the Gateway
+// serves without them (the ops map just has no data).
+func setUnreachableDeps(t *testing.T) {
+	t.Helper()
+	if os.Getenv("REDIS_URL") == "" {
+		t.Setenv("REDIS_URL", "redis://127.0.0.1:1/0")
+	}
+	if os.Getenv("LOCATION_URL") == "" {
+		t.Setenv("LOCATION_URL", "http://127.0.0.1:1")
+	}
 }
 
 // waitStatus polls url until it answers with want, failing after 10s.
@@ -137,8 +151,11 @@ func TestGateway_InvalidConfigFails(t *testing.T) {
 		"no JWT_SIGNING_KEY":    {"SERVICE_NAME": "gateway", "ORDER_URL": "http://order:8081", "JWT_SIGNING_KEY": ""},
 		"short JWT_SIGNING_KEY": {"SERVICE_NAME": "gateway", "ORDER_URL": "http://order:8081", "JWT_SIGNING_KEY": "c2hvcnQ="},
 		"no KAFKA_BROKERS":      {"SERVICE_NAME": "gateway", "ORDER_URL": "http://order:8081", "JWT_SIGNING_KEY": testSigningKey, "KAFKA_BROKERS": ""},
+		"no REDIS_URL":          {"SERVICE_NAME": "gateway", "ORDER_URL": "http://order:8081", "JWT_SIGNING_KEY": testSigningKey, "REDIS_URL": "", "LOCATION_URL": "http://location:8083"},
+		"no LOCATION_URL":       {"SERVICE_NAME": "gateway", "ORDER_URL": "http://order:8081", "JWT_SIGNING_KEY": testSigningKey, "LOCATION_URL": "", "REDIS_URL": "redis://redis:6379/0"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			setUnreachableDeps(t) // first: a case may blank one of them
 			for k, v := range env {
 				t.Setenv(k, v)
 			}
@@ -157,8 +174,10 @@ func TestGateway_InvalidConfigFails(t *testing.T) {
 			if strings.Contains(name, "JWT_SIGNING_KEY") && !strings.Contains(err.Error(), "JWT_SIGNING_KEY") {
 				t.Fatalf("err = %v; want it to name JWT_SIGNING_KEY", err)
 			}
-			if strings.Contains(name, "KAFKA_BROKERS") && !strings.Contains(err.Error(), "KAFKA_BROKERS") {
-				t.Fatalf("err = %v; want it to name KAFKA_BROKERS", err)
+			for _, v := range []string{"KAFKA_BROKERS", "REDIS_URL", "LOCATION_URL"} {
+				if strings.Contains(name, v) && !strings.Contains(err.Error(), v) {
+					t.Fatalf("err = %v; want it to name %s", err, v)
+				}
 			}
 		})
 	}
@@ -526,5 +545,22 @@ func TestGateway_CourierSocketRefusesCustomer(t *testing.T) {
 	}
 	if resp == nil || resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("response = %v, want 403", resp)
+	}
+}
+
+// /ws/ops is mounted outside Authenticate and Deadline, like /ws/courier:
+// the handler itself refuses a missing token with problem+json.
+func TestGateway_OpsSocketIsRouted(t *testing.T) {
+	url, _, _ := startGateway(t, "http://"+freeAddr(t))
+	resp, err := http.Get(url + "/ws/ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("Content-Type") != "application/problem+json" {
+		t.Errorf("GET /ws/ops without a token = %d %q; want 401 problem+json", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	if resp.Header.Get("X-Request-ID") == "" {
+		t.Error("no X-Request-ID: the WebSocket chain isn't applied")
 	}
 }
