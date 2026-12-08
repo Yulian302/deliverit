@@ -36,6 +36,11 @@ type fakeStore struct {
 	nearby    []positions.NearbyCourier
 	query     positions.NearbyQuery
 	seenSince time.Time
+
+	recent      []positions.Seen
+	truncated   bool
+	recentSince time.Time
+	recentLimit int
 }
 
 func (f *fakeStore) Save(_ context.Context, p positions.Position, seenAt, now time.Time) (bool, error) {
@@ -53,6 +58,11 @@ func (f *fakeStore) Nearby(_ context.Context, q positions.NearbyQuery, seenSince
 	f.query = q
 	f.seenSince = seenSince
 	return f.nearby, f.err
+}
+
+func (f *fakeStore) Recent(_ context.Context, seenSince time.Time, limit int) ([]positions.Seen, bool, error) {
+	f.recentSince, f.recentLimit = seenSince, limit
+	return f.recent, f.truncated, f.err
 }
 
 func newService(s positions.Store) *positions.Service {
@@ -212,5 +222,32 @@ func TestPosition_FromStore(t *testing.T) {
 	p, seen, found, err := newService(store).Position(context.Background(), courier)
 	if err != nil || !found || p != point() || !seen.Equal(now) {
 		t.Fatalf("Position = %v, %v, %v, %v; want the stored point", p, seen, found, err)
+	}
+}
+
+func TestRecent_Window(t *testing.T) {
+	for _, tc := range []struct {
+		within time.Duration
+		since  time.Time
+	}{
+		{0, now.Add(-10 * time.Minute)},
+		{30 * time.Minute, now.Add(-30 * time.Minute)},
+		{time.Hour, now.Add(-time.Hour)},
+	} {
+		store := &fakeStore{recent: []positions.Seen{{Position: point(), LastSeen: now}}, truncated: true}
+		got, truncated, err := newService(store).Recent(context.Background(), tc.within)
+		if err != nil || len(got) != 1 || !truncated {
+			t.Fatalf("Recent(%v) = %v, %v, %v; want the store's answer", tc.within, got, truncated, err)
+		}
+		if !store.recentSince.Equal(tc.since) || store.recentLimit != positions.MaxRecent {
+			t.Errorf("Recent(%v): store got since %v, limit %d; want %v, %d", tc.within, store.recentSince, store.recentLimit, tc.since, positions.MaxRecent)
+		}
+	}
+	for _, bad := range []time.Duration{-time.Second, time.Hour + time.Second} {
+		store := &fakeStore{}
+		_, _, err := newService(store).Recent(context.Background(), bad)
+		if !errors.Is(err, positions.ErrInvalid) || !store.recentSince.IsZero() {
+			t.Errorf("Recent(%v) = %v (store called: %v); want ErrInvalid, store untouched", bad, err, !store.recentSince.IsZero())
+		}
 	}
 }

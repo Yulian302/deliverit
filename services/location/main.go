@@ -214,6 +214,12 @@ func serve(ctx context.Context, cfg settings, log *slog.Logger) (err error) {
 	mux.Handle(path, rpc)
 	handler := httpx.Chain(mux, httpx.RequestID, httpx.Recover(log))
 	srv := httpx.NewServer(cfg.HTTPAddr, health.WithProbes(hc, handler))
+	// Connect-RPC clients use HTTP/2; inside the private network it runs
+	// without TLS ("h2c"), as Order and Payment do. HTTP/1.1 stays on for
+	// curl and probes.
+	srv.Protocols = new(http.Protocols)
+	srv.Protocols.SetHTTP1(true)
+	srv.Protocols.SetUnencryptedHTTP2(true)
 	return run.ServeHTTP(ctx, log, srv, hc, cfg.ShutdownGrace)
 }
 

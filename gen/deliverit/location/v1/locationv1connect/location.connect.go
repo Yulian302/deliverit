@@ -49,6 +49,9 @@ const (
 	// LocationServiceGetPositionProcedure is the fully-qualified name of the LocationService's
 	// GetPosition RPC.
 	LocationServiceGetPositionProcedure = "/deliverit.location.v1.LocationService/GetPosition"
+	// LocationServiceListCouriersProcedure is the fully-qualified name of the LocationService's
+	// ListCouriers RPC.
+	LocationServiceListCouriersProcedure = "/deliverit.location.v1.LocationService/ListCouriers"
 )
 
 // LocationServiceClient is a client for the deliverit.location.v1.LocationService service.
@@ -65,6 +68,12 @@ type LocationServiceClient interface {
 	// courier_id; NOT_FOUND for a courier never seen; UNAVAILABLE when the
 	// store is down.
 	GetPosition(context.Context, *v1.GetPositionRequest) (*v1.GetPositionResponse, error)
+	// ListCouriers returns the latest position of every courier seen within
+	// the last seen_within_seconds, most recently seen first, at most 5000.
+	// Couriers seen longer ago are left out. For the ops map's snapshot.
+	// Errors: INVALID_ARGUMENT for seen_within_seconds outside 0..3600 (0
+	// means 600); UNAVAILABLE when the store is down.
+	ListCouriers(context.Context, *v1.ListCouriersRequest) (*v1.ListCouriersResponse, error)
 }
 
 // NewLocationServiceClient constructs a client for the deliverit.location.v1.LocationService
@@ -90,6 +99,12 @@ func NewLocationServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 			connect.WithSchema(locationServiceMethods.ByName("GetPosition")),
 			connect.WithClientOptions(opts...),
 		),
+		listCouriers: connect.NewClient[v1.ListCouriersRequest, v1.ListCouriersResponse](
+			httpClient,
+			baseURL+LocationServiceListCouriersProcedure,
+			connect.WithSchema(locationServiceMethods.ByName("ListCouriers")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -97,6 +112,7 @@ func NewLocationServiceClient(httpClient connect.HTTPClient, baseURL string, opt
 type locationServiceClient struct {
 	nearbyCouriers *connect.Client[v1.NearbyCouriersRequest, v1.NearbyCouriersResponse]
 	getPosition    *connect.Client[v1.GetPositionRequest, v1.GetPositionResponse]
+	listCouriers   *connect.Client[v1.ListCouriersRequest, v1.ListCouriersResponse]
 }
 
 // NearbyCouriers calls deliverit.location.v1.LocationService.NearbyCouriers.
@@ -117,6 +133,15 @@ func (c *locationServiceClient) GetPosition(ctx context.Context, req *v1.GetPosi
 	return nil, err
 }
 
+// ListCouriers calls deliverit.location.v1.LocationService.ListCouriers.
+func (c *locationServiceClient) ListCouriers(ctx context.Context, req *v1.ListCouriersRequest) (*v1.ListCouriersResponse, error) {
+	response, err := c.listCouriers.CallUnary(ctx, connect.NewRequest(req))
+	if response != nil {
+		return response.Msg, err
+	}
+	return nil, err
+}
+
 // LocationServiceHandler is an implementation of the deliverit.location.v1.LocationService service.
 type LocationServiceHandler interface {
 	// NearbyCouriers returns couriers within radius_m of (lat, lng), nearest
@@ -131,6 +156,12 @@ type LocationServiceHandler interface {
 	// courier_id; NOT_FOUND for a courier never seen; UNAVAILABLE when the
 	// store is down.
 	GetPosition(context.Context, *v1.GetPositionRequest) (*v1.GetPositionResponse, error)
+	// ListCouriers returns the latest position of every courier seen within
+	// the last seen_within_seconds, most recently seen first, at most 5000.
+	// Couriers seen longer ago are left out. For the ops map's snapshot.
+	// Errors: INVALID_ARGUMENT for seen_within_seconds outside 0..3600 (0
+	// means 600); UNAVAILABLE when the store is down.
+	ListCouriers(context.Context, *v1.ListCouriersRequest) (*v1.ListCouriersResponse, error)
 }
 
 // NewLocationServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -152,12 +183,20 @@ func NewLocationServiceHandler(svc LocationServiceHandler, opts ...connect.Handl
 		connect.WithSchema(locationServiceMethods.ByName("GetPosition")),
 		connect.WithHandlerOptions(opts...),
 	)
+	locationServiceListCouriersHandler := connect.NewUnaryHandlerSimple(
+		LocationServiceListCouriersProcedure,
+		svc.ListCouriers,
+		connect.WithSchema(locationServiceMethods.ByName("ListCouriers")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/deliverit.location.v1.LocationService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case LocationServiceNearbyCouriersProcedure:
 			locationServiceNearbyCouriersHandler.ServeHTTP(w, r)
 		case LocationServiceGetPositionProcedure:
 			locationServiceGetPositionHandler.ServeHTTP(w, r)
+		case LocationServiceListCouriersProcedure:
+			locationServiceListCouriersHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -173,4 +212,8 @@ func (UnimplementedLocationServiceHandler) NearbyCouriers(context.Context, *v1.N
 
 func (UnimplementedLocationServiceHandler) GetPosition(context.Context, *v1.GetPositionRequest) (*v1.GetPositionResponse, error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("deliverit.location.v1.LocationService.GetPosition is not implemented"))
+}
+
+func (UnimplementedLocationServiceHandler) ListCouriers(context.Context, *v1.ListCouriersRequest) (*v1.ListCouriersResponse, error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("deliverit.location.v1.LocationService.ListCouriers is not implemented"))
 }

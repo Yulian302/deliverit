@@ -17,10 +17,13 @@ import (
 //   - Get returns found = false for a courier never seen.
 //   - Nearby returns the couriers matching q that were seen at or after
 //     seenSince, nearest first, at most q.Limit; q is already validated.
+//   - Recent returns the couriers seen at or after seenSince, most recently
+//     seen first, at most limit, and whether more matched.
 type Store interface {
 	Save(ctx context.Context, p Position, seenAt, now time.Time) (applied bool, err error)
 	Get(ctx context.Context, courierID uuid.UUID) (p Position, lastSeen time.Time, found bool, err error)
 	Nearby(ctx context.Context, q NearbyQuery, seenSince time.Time) ([]NearbyCourier, error)
+	Recent(ctx context.Context, seenSince time.Time, limit int) (seen []Seen, truncated bool, err error)
 }
 
 // Service holds the position rules. It knows nothing about Kafka or Redis.
@@ -81,4 +84,18 @@ func (s *Service) Position(ctx context.Context, courierID uuid.UUID) (p Position
 		return Position{}, time.Time{}, false, fmt.Errorf("position of %s: %w", courierID, err)
 	}
 	return p, lastSeen, found, nil
+}
+
+// Recent returns the couriers seen within the last seenWithin (0 means
+// DefaultRecentWindow, at most MaxRecentWindow), most recently seen first,
+// at most MaxRecent, and whether more were seen. Errors wrap ErrInvalid for
+// a window out of range.
+func (s *Service) Recent(ctx context.Context, seenWithin time.Duration) ([]Seen, bool, error) {
+	if seenWithin < 0 || seenWithin > MaxRecentWindow {
+		return nil, false, invalid("window %v not in 0..%v", seenWithin, MaxRecentWindow)
+	}
+	if seenWithin == 0 {
+		seenWithin = DefaultRecentWindow
+	}
+	return s.store.Recent(ctx, s.now().Add(-seenWithin), MaxRecent)
 }

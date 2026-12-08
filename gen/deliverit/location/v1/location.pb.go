@@ -380,6 +380,105 @@ func (x *GetPositionResponse) GetPosition() *CourierPosition {
 	return nil
 }
 
+type ListCouriersRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// How far back to look, 0..3600 seconds; 0 means 600 (10 minutes).
+	SeenWithinSeconds int32 `protobuf:"varint,1,opt,name=seen_within_seconds,json=seenWithinSeconds,proto3" json:"seen_within_seconds,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *ListCouriersRequest) Reset() {
+	*x = ListCouriersRequest{}
+	mi := &file_deliverit_location_v1_location_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListCouriersRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListCouriersRequest) ProtoMessage() {}
+
+func (x *ListCouriersRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_deliverit_location_v1_location_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListCouriersRequest.ProtoReflect.Descriptor instead.
+func (*ListCouriersRequest) Descriptor() ([]byte, []int) {
+	return file_deliverit_location_v1_location_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *ListCouriersRequest) GetSeenWithinSeconds() int32 {
+	if x != nil {
+		return x.SeenWithinSeconds
+	}
+	return 0
+}
+
+type ListCouriersResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Most recently seen first.
+	Couriers []*CourierPosition `protobuf:"bytes,1,rep,name=couriers,proto3" json:"couriers,omitempty"`
+	// More couriers matched than were returned (the oldest were left out).
+	Truncated     bool `protobuf:"varint,2,opt,name=truncated,proto3" json:"truncated,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListCouriersResponse) Reset() {
+	*x = ListCouriersResponse{}
+	mi := &file_deliverit_location_v1_location_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListCouriersResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListCouriersResponse) ProtoMessage() {}
+
+func (x *ListCouriersResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_deliverit_location_v1_location_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListCouriersResponse.ProtoReflect.Descriptor instead.
+func (*ListCouriersResponse) Descriptor() ([]byte, []int) {
+	return file_deliverit_location_v1_location_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *ListCouriersResponse) GetCouriers() []*CourierPosition {
+	if x != nil {
+		return x.Couriers
+	}
+	return nil
+}
+
+func (x *ListCouriersResponse) GetTruncated() bool {
+	if x != nil {
+		return x.Truncated
+	}
+	return false
+}
+
 var File_deliverit_location_v1_location_proto protoreflect.FileDescriptor
 
 const file_deliverit_location_v1_location_proto_rawDesc = "" +
@@ -408,10 +507,16 @@ const file_deliverit_location_v1_location_proto_rawDesc = "" +
 	"\n" +
 	"courier_id\x18\x01 \x01(\tR\tcourierId\"Y\n" +
 	"\x13GetPositionResponse\x12B\n" +
-	"\bposition\x18\x01 \x01(\v2&.deliverit.location.v1.CourierPositionR\bposition2\xe6\x01\n" +
+	"\bposition\x18\x01 \x01(\v2&.deliverit.location.v1.CourierPositionR\bposition\"E\n" +
+	"\x13ListCouriersRequest\x12.\n" +
+	"\x13seen_within_seconds\x18\x01 \x01(\x05R\x11seenWithinSeconds\"x\n" +
+	"\x14ListCouriersResponse\x12B\n" +
+	"\bcouriers\x18\x01 \x03(\v2&.deliverit.location.v1.CourierPositionR\bcouriers\x12\x1c\n" +
+	"\ttruncated\x18\x02 \x01(\bR\ttruncated2\xcf\x02\n" +
 	"\x0fLocationService\x12m\n" +
 	"\x0eNearbyCouriers\x12,.deliverit.location.v1.NearbyCouriersRequest\x1a-.deliverit.location.v1.NearbyCouriersResponse\x12d\n" +
-	"\vGetPosition\x12).deliverit.location.v1.GetPositionRequest\x1a*.deliverit.location.v1.GetPositionResponseBEZCgithub.com/Yulian302/deliverit/gen/deliverit/location/v1;locationv1b\x06proto3"
+	"\vGetPosition\x12).deliverit.location.v1.GetPositionRequest\x1a*.deliverit.location.v1.GetPositionResponse\x12g\n" +
+	"\fListCouriers\x12*.deliverit.location.v1.ListCouriersRequest\x1a+.deliverit.location.v1.ListCouriersResponseBEZCgithub.com/Yulian302/deliverit/gen/deliverit/location/v1;locationv1b\x06proto3"
 
 var (
 	file_deliverit_location_v1_location_proto_rawDescOnce sync.Once
@@ -425,7 +530,7 @@ func file_deliverit_location_v1_location_proto_rawDescGZIP() []byte {
 	return file_deliverit_location_v1_location_proto_rawDescData
 }
 
-var file_deliverit_location_v1_location_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
+var file_deliverit_location_v1_location_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_deliverit_location_v1_location_proto_goTypes = []any{
 	(*CourierPosition)(nil),        // 0: deliverit.location.v1.CourierPosition
 	(*NearbyCouriersRequest)(nil),  // 1: deliverit.location.v1.NearbyCouriersRequest
@@ -433,23 +538,28 @@ var file_deliverit_location_v1_location_proto_goTypes = []any{
 	(*NearbyCourier)(nil),          // 3: deliverit.location.v1.NearbyCourier
 	(*GetPositionRequest)(nil),     // 4: deliverit.location.v1.GetPositionRequest
 	(*GetPositionResponse)(nil),    // 5: deliverit.location.v1.GetPositionResponse
-	(*timestamppb.Timestamp)(nil),  // 6: google.protobuf.Timestamp
+	(*ListCouriersRequest)(nil),    // 6: deliverit.location.v1.ListCouriersRequest
+	(*ListCouriersResponse)(nil),   // 7: deliverit.location.v1.ListCouriersResponse
+	(*timestamppb.Timestamp)(nil),  // 8: google.protobuf.Timestamp
 }
 var file_deliverit_location_v1_location_proto_depIdxs = []int32{
-	6, // 0: deliverit.location.v1.CourierPosition.ts:type_name -> google.protobuf.Timestamp
-	6, // 1: deliverit.location.v1.CourierPosition.last_seen:type_name -> google.protobuf.Timestamp
+	8, // 0: deliverit.location.v1.CourierPosition.ts:type_name -> google.protobuf.Timestamp
+	8, // 1: deliverit.location.v1.CourierPosition.last_seen:type_name -> google.protobuf.Timestamp
 	3, // 2: deliverit.location.v1.NearbyCouriersResponse.couriers:type_name -> deliverit.location.v1.NearbyCourier
 	0, // 3: deliverit.location.v1.NearbyCourier.position:type_name -> deliverit.location.v1.CourierPosition
 	0, // 4: deliverit.location.v1.GetPositionResponse.position:type_name -> deliverit.location.v1.CourierPosition
-	1, // 5: deliverit.location.v1.LocationService.NearbyCouriers:input_type -> deliverit.location.v1.NearbyCouriersRequest
-	4, // 6: deliverit.location.v1.LocationService.GetPosition:input_type -> deliverit.location.v1.GetPositionRequest
-	2, // 7: deliverit.location.v1.LocationService.NearbyCouriers:output_type -> deliverit.location.v1.NearbyCouriersResponse
-	5, // 8: deliverit.location.v1.LocationService.GetPosition:output_type -> deliverit.location.v1.GetPositionResponse
-	7, // [7:9] is the sub-list for method output_type
-	5, // [5:7] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	0, // 5: deliverit.location.v1.ListCouriersResponse.couriers:type_name -> deliverit.location.v1.CourierPosition
+	1, // 6: deliverit.location.v1.LocationService.NearbyCouriers:input_type -> deliverit.location.v1.NearbyCouriersRequest
+	4, // 7: deliverit.location.v1.LocationService.GetPosition:input_type -> deliverit.location.v1.GetPositionRequest
+	6, // 8: deliverit.location.v1.LocationService.ListCouriers:input_type -> deliverit.location.v1.ListCouriersRequest
+	2, // 9: deliverit.location.v1.LocationService.NearbyCouriers:output_type -> deliverit.location.v1.NearbyCouriersResponse
+	5, // 10: deliverit.location.v1.LocationService.GetPosition:output_type -> deliverit.location.v1.GetPositionResponse
+	7, // 11: deliverit.location.v1.LocationService.ListCouriers:output_type -> deliverit.location.v1.ListCouriersResponse
+	9, // [9:12] is the sub-list for method output_type
+	6, // [6:9] is the sub-list for method input_type
+	6, // [6:6] is the sub-list for extension type_name
+	6, // [6:6] is the sub-list for extension extendee
+	0, // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_deliverit_location_v1_location_proto_init() }
@@ -463,7 +573,7 @@ func file_deliverit_location_v1_location_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_deliverit_location_v1_location_proto_rawDesc), len(file_deliverit_location_v1_location_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   6,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

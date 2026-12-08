@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"connectrpc.com/connect"
 	"connectrpc.com/otelconnect"
@@ -73,6 +74,19 @@ func (h *Handler) GetPosition(ctx context.Context, req *locationv1.GetPositionRe
 		return nil, connect.NewError(connect.CodeNotFound, errNotFound)
 	}
 	return &locationv1.GetPositionResponse{Position: toProto(p, seen)}, nil
+}
+
+// ListCouriers implements locationv1connect.LocationServiceHandler.
+func (h *Handler) ListCouriers(ctx context.Context, req *locationv1.ListCouriersRequest) (*locationv1.ListCouriersResponse, error) {
+	seen, truncated, err := h.svc.Recent(ctx, time.Duration(req.GetSeenWithinSeconds())*time.Second)
+	if err != nil {
+		return nil, h.toConnectError(ctx, err)
+	}
+	out := make([]*locationv1.CourierPosition, len(seen))
+	for i, s := range seen {
+		out[i] = toProto(s.Position, s.LastSeen)
+	}
+	return &locationv1.ListCouriersResponse{Couriers: out, Truncated: truncated}, nil
 }
 
 // toConnectError maps an error to its Connect code. Every error that isn't
