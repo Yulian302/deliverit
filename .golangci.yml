@@ -65,6 +65,14 @@ linters:
               desc: services must not import each other; use the RPC contract in gen/
             - pkg: github.com/Yulian302/deliverit/services/payment
               desc: services must not import each other; use the RPC contract in gen/
+        # The simulator is a client: it may use gen/ and platform/, but it
+        # reaches services only through the public API, which it exists to test.
+        simulator-uses-public-api:
+          files:
+            - "**/simulator/**"
+          deny:
+            - pkg: github.com/Yulian302/deliverit/services
+              desc: the simulator talks to the Gateway's public API, never to service code
         # Inside a service: business rules and domain types know nothing about
         # transport or storage (handler → service → store). Only rpc.go may
         # import RPC/HTTP code, only store.go the database.

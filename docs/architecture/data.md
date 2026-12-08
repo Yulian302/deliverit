@@ -1,6 +1,6 @@
 # Data, states and events
 
-What is stored where, which states an order and a payment go through, and what travels on Kafka. Back to the [overview](README.md).
+What is stored where, which states an order, a payment and a courier's liveness go through, and what travels on Kafka. Back to the [overview](README.md).
 
 ## 1. order_db (owned by Order)
 
@@ -113,7 +113,48 @@ erDiagram
 
 There's no foreign key to `orders`: it's another service's database. The link is the `order_id` value, which is also the primary key, so there is **at most one payment per order**, whatever retries happen. A `Void` for an order with no payment yet inserts a `VOIDED` row with amount 0, a **tombstone**, so a late `Authorize` finds it instead of authorizing.
 
-## 3. Order state machine
+## 3. location_db (owned by Location)
+
+```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
+erDiagram
+    courier_liveness {
+        uuid courier_id PK
+        text state "live | suspect | lost"
+        bigint version "events emitted so far"
+        timestamptz last_seen "the courier's last GPS, as of the latest change"
+        timestamptz changed_at
+    }
+    outbox {
+        bigserial id PK
+        uuid event_id UK
+        text topic "couriers.events"
+        text key "courier ID"
+        text event_type
+        bytea payload "Envelope"
+        jsonb headers "trace context"
+        timestamptz sent_at "NULL until published"
+    }
+```
+
+Small on purpose: positions live in Redis. `courier_liveness` holds what Location last **reported** about each courier, written only by the liveness sweeper, and each change that emits an event writes its `outbox` row in the same transaction (the same table, and the same relay code, as Order's). `version` is the `aggregate_version` of the courier's latest event; moves to and from `suspect` emit nothing and keep it, so consumers never see a gap. The partial index `WHERE state <> 'lost'` holds only the couriers the sweeper watches.
+
+## 4. Redis (owned by Location)
+
+Couriers' latest positions: overwritten by every newer point, never a history.
+
+| Key | Type | Holds | Written by | Read by |
+|---|---|---|---|---|
+| `courier:<id>` | hash | `lat`, `lng` (exact), `seq`, `ts` (device clock), `last_seen` (Gateway clock), `pub_at` / `ops_pub_at` (throttles), `reported` (liveness) | save script | `GetPosition`, `NearbyCouriers`, the sweeper |
+| `couriers:geo` | GEO set | every courier's position (rounded to the GEO grid) | save script | `NearbyCouriers` (`GEOSEARCH`) |
+| `couriers:last_seen` | sorted set | courier ID → `last_seen` ms | save script | `NearbyCouriers` (live filter, 90s), the sweeper |
+| `couriers:woke` | set | couriers whose GPS arrives while not marked `reported` | save script | the sweeper (then removes them) |
+| `pos.courier.<id>` | Pub/Sub channel | `CourierPosition` (protobuf), ≤ 1/s per courier | save script | *planned:* Gateway tracking sockets |
+| `pos.ops` | Pub/Sub channel | `CourierPosition`, ≤ 1 per 5s per courier | save script | *planned:* the ops map |
+
+One Lua script per GPS point does all of it atomically: drop the point unless its `seq` is above the stored one, write the hash, `GEOADD`, `ZADD`, publish if the throttle allows, and wake the courier if it isn't `reported`. The throttles run on Location's clock, so a backlog replayed after an outage publishes at most once per second per courier.
+
+## 5. Order state machine
 
 The full machine from SPEC §5. Transitions marked ✅ exist in code; the rest come with the restaurant and delivery slices.
 
@@ -138,7 +179,7 @@ stateDiagram-v2
 
 ✅ = built (slice 2). Every cancel sets `void_pending`, and the payment is voided afterwards. Every transition is a conditional `UPDATE … WHERE status = <expected>` that bumps `version` and writes an event to the outbox in the same transaction (SPEC §8.4). A transition that doesn't apply is logged, never forced.
 
-## 4. Payment state machine
+## 6. Payment state machine
 
 ```mermaid
 %%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
@@ -155,18 +196,37 @@ stateDiagram-v2
 
 Every operation is idempotent per order: repeating it returns the current payment instead of failing. The only errors are for operations that make no sense, such as capturing a voided payment, voiding a captured one, or authorizing the same order with a different amount (all `FAILED_PRECONDITION`).
 
-## 5. Kafka topics
+## 7. Courier liveness (Location)
 
-Created by `order kafka-init` (auto-creation is off on the broker).
+Whether a courier's GPS is arriving (SPEC §7.5). It is **not** availability: Dispatch combines it with the courier's own online/offline choice.
+
+```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
+stateDiagram-v2
+    [*] --> live: first GPS point<br/>emits courier.online
+    live --> suspect: no GPS for 30s
+    suspect --> live: GPS again
+    suspect --> lost: no GPS for 90s<br/>emits courier.offline
+    live --> lost: no GPS for 90s<br/>(sweeper was down)<br/>emits courier.offline
+    lost --> live: GPS again<br/>emits courier.online
+```
+
+The sweeper ticks every 2s on one Location instance. Each move is a conditional `UPDATE … WHERE state = <from>` in the same transaction as its outbox row, so a courier's events always alternate: online, offline, online… A courier who went `suspect` and came back emits nothing, because nobody was told it was gone.
+
+## 8. Kafka topics
+
+Created by each owner's `kafka-init` (auto-creation is off on the broker).
 
 | Topic | Partitions | Retention | Key | Producer | Consumer groups |
 |---|---|---|---|---|---|
 | `orders.events` | 6 | 7 days | order ID | Order (outbox relay) | `order-payment` (Order's payment worker); *planned:* `dispatch`, `gateway-<instance>` |
 | `orders.events.dlq` | 1 | 30 days | same as source | consumers (dead letters) | ops, by hand |
+| `courier.gps` | 6 | 1 hour | courier ID | Gateway (`/ws/courier`, directly, `acks=1`) | `location` (GPS ingest) |
+| `couriers.events` | 6 | 7 days | courier ID | Location (outbox relay) | *planned:* `dispatch` |
 
-The key is the order ID, so all of an order's events land in one partition, in order.
+The key is the aggregate's ID (order or courier), so all of its events land in one partition, in order. `courier.gps` is a raw, lossy stream: its value is a bare `GpsPoint`, not an Envelope, and nothing replays it far back.
 
-## 6. Events
+## 9. Events
 
 Every record's value is a protobuf **Envelope** ([envelope.proto](../../proto/deliverit/events/v1/envelope.proto)) around the event message:
 
@@ -196,10 +256,20 @@ classDiagram
         string order_id
         string reason
     }
+    class CourierOnline {
+        string courier_id
+        Timestamp last_seen
+    }
+    class CourierOffline {
+        string courier_id
+        Timestamp last_seen
+    }
     Envelope ..> OrderPlaced : type order.placed
     Envelope ..> OrderPaymentAuthorized : type order.payment_authorized
     Envelope ..> OrderFailed : type order.failed
     Envelope ..> OrderCancelled : type order.cancelled
+    Envelope ..> CourierOnline : type courier.online
+    Envelope ..> CourierOffline : type courier.offline
 ```
 
 | Type | Version | Written when | Payload |
@@ -208,6 +278,8 @@ classDiagram
 | `order.payment_authorized` | 2 | `PENDING_PAYMENT → AWAITING_RESTAURANT` | `OrderPaymentAuthorized` |
 | `order.failed` | 2 | `PENDING_PAYMENT → FAILED` | `OrderFailed`, reason `payment_declined` or `payment_timeout` |
 | `order.cancelled` | 2 or 3 | `PENDING_PAYMENT` or `AWAITING_RESTAURANT → CANCELLED` | `OrderCancelled`, reason `customer_cancelled` |
+| `courier.online` | 1, 3, 5… | first GPS point, or GPS again after `lost` | `CourierOnline` (`last_seen` = the point that woke it) |
+| `courier.offline` | 2, 4, 6… | `live` or `suspect → lost` (90s without GPS) | `CourierOffline` (`last_seen` = the last point) |
 
 Record headers: `event-type` (so consumers can skip records without decoding them), `traceparent` / `tracestate` (the trace), and on dead letters `dlq-error`, `dlq-source-topic`, `dlq-source-partition`, `dlq-source-offset`, `dlq-attempts`.
 

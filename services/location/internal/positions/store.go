@@ -21,9 +21,15 @@ const (
 	// "couriers near X".
 	GeoKey = "couriers:geo"
 	// LastSeenKey is a sorted set of courier IDs scored by when the Gateway
-	// received their latest stored point (Unix ms): the liveness sweeper
-	// reads the oldest end.
+	// received their latest stored point (Unix ms): Nearby's live filter
+	// and the liveness sweeper read it.
 	LastSeenKey = "couriers:last_seen"
+	// WokeKey is the set of couriers whose GPS arrives while they aren't
+	// reported live (no reported flag on their hash): new couriers, lost
+	// ones, and ones stored before liveness existed. The liveness sweeper
+	// records each (courier.online if needed), sets the flag
+	// (MarkReported), then removes it from the set (AckWoken).
+	WokeKey = "couriers:woke"
 )
 
 // Redis Pub/Sub fan-out of stored points to the Gateways (SPEC §6). The
@@ -47,7 +53,8 @@ func CourierChannel(id uuid.UUID) string { return "pos.courier." + id.String() }
 // courierKey is the hash with one courier's latest point: lat, lng, seq, ts
 // (device clock), last_seen (when the Gateway received it), and pub_at /
 // ops_pub_at (when it was last published to each channel, Location's
-// clock), times in Unix ms. The exact coordinates live here: GEO stores
+// clock), times in Unix ms, and reported = 1 while the liveness sweeper has
+// the courier recorded as live (MarkReported; MarkLost removes it). The exact coordinates live here: GEO stores
 // them rounded to its 52-bit grid.
 func courierKey(id uuid.UUID) string { return "courier:" + id.String() }
 
@@ -61,7 +68,15 @@ func courierKey(id uuid.UUID) string { return "courier:" + id.String() }
 // and must not flood the channels. Times in ms are ~1.8e12, exact in Lua's
 // doubles.
 //
-// KEYS: courier hash, GeoKey, LastSeenKey.
+// A stored point also wakes the courier (SADD WokeKey) unless its hash has
+// the reported flag. It's a flag, not a "long gap since the previous point"
+// test: the gap would be measured on the Gateway's clock, the sweeper's
+// lost decision on Location's, and with skew a lost courier could come back
+// without waking. And it's "not reported" rather than "lost", so couriers
+// that were never recorded (stored before liveness existed, or a Redis
+// restore) wake too.
+//
+// KEYS: courier hash, GeoKey, LastSeenKey, WokeKey.
 // ARGV: courier ID, lng, lat, seq, ts ms, seen ms, now ms, payload,
 // courier channel, ops channel, PublishEvery ms, OpsPublishEvery ms.
 // Returns 1 if stored, 0 if stale.
@@ -73,6 +88,9 @@ end
 redis.call('GEOADD', KEYS[2], ARGV[2], ARGV[3], ARGV[1])
 redis.call('HSET', KEYS[1], 'lat', ARGV[3], 'lng', ARGV[2], 'seq', ARGV[4], 'ts', ARGV[5], 'last_seen', ARGV[6])
 redis.call('ZADD', KEYS[3], ARGV[6], ARGV[1])
+if not redis.call('HGET', KEYS[1], 'reported') then
+  redis.call('SADD', KEYS[4], ARGV[1])
+end
 local now = tonumber(ARGV[7])
 local function publish(field, channel, every)
   local at = tonumber(redis.call('HGET', KEYS[1], field) or '0')
@@ -115,6 +133,34 @@ end
 return out
 `)
 
+// markLostScript removes a courier's reported flag, so its next point wakes
+// it, but only if its latest point is still older than seen-before: a point
+// that arrived after the sweeper read last_seen wins, and the courier is
+// not reported lost.
+//
+// KEYS: courier hash, LastSeenKey.
+// ARGV: courier ID, seen-before ms (exclusive).
+// Returns 1 if the courier is lost, 0 if not (fresh, or never seen).
+var markLostScript = goredis.NewScript(`
+local seen = redis.call('ZSCORE', KEYS[2], ARGV[1])
+if not seen or tonumber(seen) >= tonumber(ARGV[2]) then
+  return 0
+end
+redis.call('HDEL', KEYS[1], 'reported')
+return 1
+`)
+
+// markReportedScript sets the reported flag on each existing courier hash
+// (KEYS); a hash that doesn't exist is left alone, never created.
+var markReportedScript = goredis.NewScript(`
+for _, k in ipairs(KEYS) do
+  if redis.call('EXISTS', k) == 1 then
+    redis.call('HSET', k, 'reported', '1')
+  end
+end
+return 0
+`)
+
 // RedisStore implements Store on Redis.
 type RedisStore struct {
 	c *goredis.Client
@@ -135,7 +181,7 @@ func (s *RedisStore) Save(ctx context.Context, p Position, seenAt, now time.Time
 		return false, fmt.Errorf("positions store: encode: %w", err)
 	}
 	n, err := saveScript.Run(ctx, s.c,
-		[]string{courierKey(p.CourierID), GeoKey, LastSeenKey},
+		[]string{courierKey(p.CourierID), GeoKey, LastSeenKey, WokeKey},
 		id, formatFloat(p.Lng), formatFloat(p.Lat), p.Seq, p.TS.UnixMilli(), seenAt.UnixMilli(),
 		now.UnixMilli(), payload, CourierChannel(p.CourierID), OpsChannel,
 		PublishEvery.Milliseconds(), OpsPublishEvery.Milliseconds(),
@@ -144,6 +190,93 @@ func (s *RedisStore) Save(ctx context.Context, p Position, seenAt, now time.Time
 		return false, fmt.Errorf("positions store: save: %w", err)
 	}
 	return n == 1, nil
+}
+
+// Woken returns up to limit woken couriers (see WokeKey), in no order.
+func (s *RedisStore) Woken(ctx context.Context, limit int) ([]uuid.UUID, error) {
+	members, err := s.c.SRandMemberN(ctx, WokeKey, int64(limit)).Result()
+	if err != nil {
+		return nil, fmt.Errorf("positions store: woken: %w", err)
+	}
+	return parseIDs(members)
+}
+
+// AckWoken removes couriers from the woke set once their wake is recorded.
+func (s *RedisStore) AckWoken(ctx context.Context, ids []uuid.UUID) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	members := make([]any, len(ids))
+	for i, id := range ids {
+		members[i] = id.String()
+	}
+	if err := s.c.SRem(ctx, WokeKey, members...).Err(); err != nil {
+		return fmt.Errorf("positions store: ack woken: %w", err)
+	}
+	return nil
+}
+
+// LastSeen returns when each courier's latest point was received. Couriers
+// never seen are absent from the map.
+func (s *RedisStore) LastSeen(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]time.Time, error) {
+	out := make(map[uuid.UUID]time.Time, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	members := make([]string, len(ids))
+	for i, id := range ids {
+		members[i] = id.String()
+	}
+	scores, err := s.c.ZMScore(ctx, LastSeenKey, members...).Result()
+	if err != nil {
+		return nil, fmt.Errorf("positions store: last seen: %w", err)
+	}
+	for i, ms := range scores {
+		if ms > 0 { // go-redis reports a missing member as 0
+			out[ids[i]] = time.UnixMilli(int64(ms)).UTC()
+		}
+	}
+	return out, nil
+}
+
+// MarkReported records that the sweeper has these couriers as live: their
+// next points don't wake them.
+func (s *RedisStore) MarkReported(ctx context.Context, ids []uuid.UUID) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	keys := make([]string, len(ids))
+	for i, id := range ids {
+		keys[i] = courierKey(id)
+	}
+	if err := markReportedScript.Run(ctx, s.c, keys).Err(); err != nil {
+		return fmt.Errorf("positions store: mark reported: %w", err)
+	}
+	return nil
+}
+
+// MarkLost reports a courier lost if its latest point was received before
+// seenBefore, and returns whether it did. The courier's next stored point
+// wakes it.
+func (s *RedisStore) MarkLost(ctx context.Context, id uuid.UUID, seenBefore time.Time) (bool, error) {
+	n, err := markLostScript.Run(ctx, s.c, []string{courierKey(id), LastSeenKey},
+		id.String(), seenBefore.UnixMilli()).Int()
+	if err != nil {
+		return false, fmt.Errorf("positions store: mark lost: %w", err)
+	}
+	return n == 1, nil
+}
+
+func parseIDs(members []string) ([]uuid.UUID, error) {
+	ids := make([]uuid.UUID, len(members))
+	for i, m := range members {
+		id, err := uuid.Parse(m)
+		if err != nil {
+			return nil, fmt.Errorf("positions store: bad courier ID %q: %w", m, err)
+		}
+		ids[i] = id
+	}
+	return ids, nil
 }
 
 // Get implements Store.

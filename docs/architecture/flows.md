@@ -1,6 +1,6 @@
 # Runtime flows
 
-Sequence diagrams of what happens at runtime, in the order an order lives through it. Back to the [overview](README.md).
+Sequence diagrams of what happens at runtime: first in the order an order lives through it, then a courier's GPS and liveness. Back to the [overview](README.md).
 
 1. [Placing an order](#1-placing-an-order) (idempotent, one transaction)
 2. [The outbox relay](#2-the-outbox-relay) (DB → Kafka)
@@ -10,6 +10,8 @@ Sequence diagrams of what happens at runtime, in the order an order lives throug
 6. [Cancelling an order](#6-cancelling-an-order) (and voiding its payment)
 7. [Inside the consumer](#7-inside-the-consumer) (partitions, retries, DLQ)
 8. [One trace across everything](#8-one-trace-across-everything)
+9. [Courier GPS](#9-courier-gps) (phone → Gateway → Kafka → Location → Redis)
+10. [Courier liveness](#10-courier-liveness) (the sweeper, online and offline events)
 
 ---
 
@@ -311,3 +313,87 @@ flowchart LR
 ```
 
 The relay runs long after the request has finished, so the trace context is **stored** in the outbox row when the order is written, and the relay continues the trace from there.
+
+## 9. Courier GPS
+
+A courier's phone streams points over one WebSocket. Nothing waits on a point: each step hands it on, and a lost point is replaced by the next one a few seconds later.
+
+```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
+sequenceDiagram
+    autonumber
+    participant P as Courier phone
+    participant G as Gateway
+    participant K as Kafka courier.gps
+    participant L as Location ingester
+    participant R as Redis
+
+    P->>G: GET /ws/courier<br/>Sec-WebSocket-Protocol: bearer, JWT
+    G->>G: check JWT, role courier, Origin
+    G-->>P: 101 Switching Protocols (bearer)
+    loop every few seconds
+        P->>G: {"lat", "lng", "seq", "ts"}
+        G->>K: produce GpsPoint (key = courier ID from the JWT, acks=1)
+    end
+    K->>L: fetch (group location, one loop per partition)
+    L->>L: Validate: ranges, seq, clock skew<br/>(invalid → logged and dropped)
+    L->>R: save script (one Lua call, atomic)
+    Note over R: drop unless seq > stored seq<br/>HSET courier:ID, GEOADD, ZADD last_seen<br/>PUBLISH pos.courier.ID if ≥ 1s since the last<br/>PUBLISH pos.ops if ≥ 5s since the last<br/>SADD couriers:woke unless reported
+    L->>K: mark the offset (committed in the background)
+```
+
+- **The courier ID comes from the token**, never from the message, so a courier can only move themselves.
+- **Out-of-order and duplicate points** are harmless: the script keeps the highest `seq`, so a replay or a reordered batch never moves a courier backwards.
+- **If Redis is down**, the ingester retries the same point until it's back (and `/readyz` fails), then carries on from the committed offset.
+
+## 10. Courier liveness
+
+The sweeper turns "is GPS arriving?" into `courier.online` / `courier.offline` events. It runs on one Location instance (advisory lock) and ticks every 2s: woken couriers first, then everyone it has as live or suspect.
+
+```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
+sequenceDiagram
+    autonumber
+    participant S as Sweeper
+    participant R as Redis
+    participant DB as location_db
+    participant Rel as Outbox relay
+    participant K as Kafka couriers.events
+
+    Note over S,R: 1. Woken couriers (first GPS, or GPS again after lost)
+    S->>R: SRANDMEMBER couriers:woke 500
+    S->>DB: states of those couriers
+    S->>R: ZMSCORE couriers:last_seen
+    loop each woken courier not already live
+        S->>DB: BEGIN, insert or UPDATE … WHERE state = from,<br/>outbox courier.online, COMMIT
+    end
+    S->>R: HSET reported = 1 (their next points don't wake them)
+    S->>R: SREM couriers:woke
+
+    Note over S,R: 2. Silent couriers
+    S->>DB: couriers live or suspect
+    S->>R: ZMSCORE couriers:last_seen
+    alt silent ≥ 30s, live
+        S->>DB: live → suspect (no event)
+    else silent ≥ 90s
+        S->>R: mark lost: HDEL reported,<br/>only if last_seen is still that old
+        alt a point arrived just now
+            R-->>S: 0: leave the courier alone
+        else still silent
+            R-->>S: 1
+            S->>DB: BEGIN, UPDATE … → lost, outbox courier.offline, COMMIT
+        end
+    else GPS again within 90s, suspect
+        S->>DB: suspect → live (no event)
+    end
+
+    Rel->>DB: unsent rows, in id order
+    Rel->>K: produce (key = courier ID), then mark sent
+```
+
+Every step is safe to repeat, which is what makes a crash anywhere harmless:
+
+- **Postgres fails after Redis was told "lost":** the next tick finds the courier still live in Postgres and still silent, and tries again. If GPS came back in between, the courier is woken, Postgres still says live, and nothing is emitted, which is right: no offline was ever announced.
+- **The sweeper dies after recording an online, before acking:** the courier is still in `couriers:woke`; the next tick finds it live and only marks and acks it.
+- **Redis loses its data:** every courier looks unreported and is woken; Postgres says live, so no events go out, only the flags come back.
+

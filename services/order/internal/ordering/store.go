@@ -16,8 +16,8 @@ import (
 
 	eventsv1 "github.com/Yulian302/deliverit/gen/deliverit/events/v1"
 	orderv1 "github.com/Yulian302/deliverit/gen/deliverit/order/v1"
+	"github.com/Yulian302/deliverit/platform/outbox/pgoutbox"
 	"github.com/Yulian302/deliverit/services/order/internal/ordering/dbgen"
-	"github.com/Yulian302/deliverit/services/order/internal/outbox"
 )
 
 // Statement timeouts (milliseconds) inside PlaceOrder's transaction.
@@ -411,5 +411,5 @@ func writeEvent(ctx context.Context, tx pgx.Tx, orderID uuid.UUID, eventType str
 	if err != nil {
 		return fmt.Errorf("ordering store: encode envelope: %w", err)
 	}
-	return outbox.Write(ctx, tx, eventID, TopicOrderEvents, orderID.String(), eventType, env)
+	return pgoutbox.Write(ctx, tx, eventID, TopicOrderEvents, orderID.String(), eventType, env)
 }

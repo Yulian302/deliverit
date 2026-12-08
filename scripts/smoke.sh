@@ -14,13 +14,17 @@
 #      worker voids its payment (order.cancelled, payment VOIDED);
 #   6. the search request is ONE trace in Tempo: gateway → order → postgres,
 #      and the order's trace runs on through Kafka to the worker and Payment;
-#   7. its log lines from both services are in Loki, linked by trace ID.
+#   7. its log lines from both services are in Loki, linked by trace ID;
+#   8. a fake courier (simulator/cmd/fakecourier) streams GPS over the
+#      WebSocket: Location stores it (GetPosition, NearbyCouriers), fans it out
+#      on Redis Pub/Sub, drops a stale point, and announces courier.online.
 #
-# Needs curl and jq. Exits non-zero, with the reason, on the first failure.
+# Needs curl, jq and Go. Exits non-zero, with the reason, on the first failure.
 set -euo pipefail
 
 GATEWAY=${GATEWAY_URL:-http://localhost:8080}
 PAYMENT=${PAYMENT_URL:-http://localhost:8082}
+LOCATION=${LOCATION_URL:-http://localhost:8083}
 GRAFANA=${GRAFANA_URL:-http://localhost:3000}
 TEMPO="$GRAFANA/api/datasources/proxy/uid/tempo"
 LOKI="$GRAFANA/api/datasources/proxy/uid/loki"
@@ -37,6 +41,9 @@ retry() {
     sleep 1
   done
 }
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+compose() { docker compose -f "$root/deploy/compose/docker-compose.yml" "$@"; }
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -244,5 +251,55 @@ logs_of_trace() {
 logs_complete() { logs_of_trace && grep -qx gateway "$tmp/log_services" && grep -qx order "$tmp/log_services"; }
 retry 30 logs_complete || fail "no log lines for trace $trace_id from both services in Loki after 30s (found: $(tr '\n' ' ' < "$tmp/log_services" 2>/dev/null))"
 pass "gateway and order log lines carry trace_id=$trace_id"
+
+# ── 8 ──────────────────────────────────────────────────────────────────────
+step "8. Courier GPS: stored, fanned out, de-duplicated, announced"
+courier_id=0193a1b1-0000-7000-8000-0000000000b2 # Iryna, a demo courier (b1 is left for demos by hand)
+fakecourier() { (cd "$root" && go run ./simulator/cmd/fakecourier -gateway "$GATEWAY" -courier "$courier_id" "$@"); }
+location() { # $1 = RPC, $2 = JSON request
+  curl -fsS -H 'Content-Type: application/json' -d "$2" "$LOCATION/deliverit.location.v1.LocationService/$1"
+}
+stored_seq() { location GetPosition "{\"courierId\":\"$courier_id\"}" | jq -r .position.seq; }
+
+# Listen on the courier's channel before it sends anything (timeout ends it).
+compose exec -T redis timeout 30 redis-cli SUBSCRIBE "pos.courier.$courier_id" > "$tmp/pubsub" 2>&1 &
+subscribed() { grep -qx subscribe "$tmp/pubsub"; }
+retry 10 subscribed || fail "redis-cli SUBSCRIBE pos.courier.$courier_id didn't start within 10s"
+
+fakecourier -points 3 -every 1s -from 50.4501,30.5234 > "$tmp/courier.out" 2>&1 ||
+  fail "fakecourier failed: $(cat "$tmp/courier.out")"
+last_seq=$(sed -n 's/.*last seq \([0-9]*\),.*/\1/p' "$tmp/courier.out" | tail -1)
+[[ $last_seq =~ ^[0-9]+$ ]] || fail "no summary line from fakecourier: $(cat "$tmp/courier.out")"
+pass "fakecourier sent 3 points over /ws/courier (last seq $last_seq)"
+
+seq_is_last() { [[ $(stored_seq) == "$last_seq" ]]; }
+retry 10 seq_is_last || fail "GetPosition seq $(stored_seq) after 10s; want $last_seq"
+pass "GetPosition → the latest point (seq $last_seq)"
+nearby=$(location NearbyCouriers '{"lat":50.4501,"lng":30.5234,"radiusM":1000}')
+jq -e --arg id "$courier_id" 'any(.couriers[]; .position.courierId == $id)' <<< "$nearby" >/dev/null ||
+  fail "NearbyCouriers within 1 km doesn't list $courier_id: $nearby"
+pass "NearbyCouriers within 1 km lists the courier"
+
+fakecourier -points 1 -seq 1 > "$tmp/stale.out" 2>&1 || fail "fakecourier (stale point) failed: $(cat "$tmp/stale.out")"
+sleep 3 # time for the point to reach Location, which must drop it
+[[ $(stored_seq) == "$last_seq" ]] || fail "a point with seq 1 replaced seq $last_seq; stale points must be dropped"
+pass "a stale point (seq 1) was dropped: still seq $last_seq"
+
+messages=$(grep -cx message "$tmp/pubsub" || true)
+((messages >= 1)) || fail "no message on Redis channel pos.courier.$courier_id"
+pass "Redis Pub/Sub pos.courier.<id> got $messages message(s) (throttled to ≤ 1/s)"
+
+courier_events() {
+  compose exec -T kafka \
+    /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic couriers.events \
+    --from-beginning --timeout-ms 5000 \
+    --property print.key=true --property print.headers=true --property print.value=false 2>/dev/null \
+    | grep -F "$courier_id" > "$tmp/courier_events" || true
+  grep -q 'event-type:courier.online' "$tmp/courier_events"
+}
+# The sweeper ticks every 2s. On a second smoke run the courier is already
+# live, and the earlier run's record is the one found.
+retry 15 courier_events || fail "no courier.online record with key $courier_id in couriers.events within 15s"
+pass "couriers.events has courier.online for the courier"
 
 printf '\n\033[32mSmoke test passed.\033[0m Open the trace: %s/explore (Tempo, trace ID %s)\n' "$GRAFANA" "$trace_id"

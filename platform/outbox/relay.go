@@ -15,7 +15,6 @@ package outbox
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -29,6 +28,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/Yulian302/deliverit/platform/kafka"
+	"github.com/Yulian302/deliverit/platform/pg"
 )
 
 // HeaderEventType is the record header that carries the event type, so
@@ -232,4 +232,4 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 
 // ErrLockLost is what a Store's WithLock returns when the connection holding
 // the lock fails while fn runs.
-var ErrLockLost = errors.New("outbox: relay lock lost")
+var ErrLockLost = pg.ErrLockLost

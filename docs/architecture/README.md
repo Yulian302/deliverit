@@ -1,13 +1,13 @@
 # DeliverIt architecture
 
-How the system works today (end of slice 2), drawn at different levels. The design and its reasons are in [SPEC.md](../SPEC.md); these pages show what is **built**. Parts the spec plans but that don't exist yet (Dispatch, Location, the web app, the simulator) are left out or marked *planned*.
+How the system works today (slice 2, plus slice 3's Location service: courier GPS, live positions and liveness), drawn at different levels. The design and its reasons are in [SPEC.md](../SPEC.md); these pages show what is **built**. Parts the spec plans but that don't exist yet (Dispatch, the Gateway's tracking and ops sockets, the web app, the simulator) are left out or marked *planned*.
 
 | Page | What it shows |
 |---|---|
-| this page | the system as a whole: containers, how they talk, the layers inside each service, and what runs inside Order |
-| [flows.md](flows.md) | runtime behaviour as sequence diagrams: placing an order, the outbox relay, the payment worker, the sweep, the circuit breaker, cancelling, the consumer's internals |
-| [data.md](data.md) | data: the databases (ER diagrams), the state machines, Kafka topics and events |
-| [code.md](code.md) | code structure as UML class diagrams: the platform packages and the payment step |
+| this page | the system as a whole: containers, how they talk, the layers inside each service, and what runs inside Order and Location |
+| [flows.md](flows.md) | runtime behaviour as sequence diagrams: placing an order, the outbox relay, the payment worker, the sweep, the circuit breaker, cancelling, the consumer's internals, courier GPS, courier liveness |
+| [data.md](data.md) | data: the databases (ER diagrams), Redis keys, the state machines, Kafka topics and events |
+| [code.md](code.md) | code structure as UML class diagrams: the platform packages, the payment step and the liveness sweeper |
 
 The diagrams are [Mermaid](https://mermaid.js.org/); GitHub renders them in place.
 
@@ -21,12 +21,14 @@ Who uses the system and what it depends on.
 %%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 flowchart LR
     customer(["Customer<br/>(curl, later the web app)"])
+    courier(["Courier<br/>(phone: for now the fake courier CLI)"])
     ops(["Developer / ops"])
     system["DeliverIt<br/>food delivery backend"]
     grafana["Grafana<br/>traces · logs · metrics"]
 
     customer -- "REST + JWT<br/>:8080" --> system
-    ops -- "Kafka UI :8090<br/>Connect :8081 / :8082" --> system
+    courier -- "WebSocket + JWT<br/>GPS every few seconds" --> system
+    ops -- "Kafka UI :8090<br/>Connect :8081 / :8082 / :8083" --> system
     system -- "OTLP" --> grafana
     ops -- ":3000" --> grafana
 ```
@@ -41,12 +43,16 @@ Everything `make up` starts ([docker-compose.yml](../../deploy/compose/docker-co
 %%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 flowchart LR
     client(["Client"])
-    gw["<b>Gateway</b> :8080<br/>public REST API<br/>JWT check, demo login"]
+    courierc(["Courier app"])
+    gw["<b>Gateway</b> :8080<br/>public REST API, /ws/courier<br/>JWT check, demo login"]
     order["<b>Order</b> :8081<br/>catalog, orders, idempotency, cancel<br/>outbox relay, payment worker, sweep"]
     pay["<b>Payment</b> :8082<br/>mock payment provider<br/>(chaos settings)"]
-    kafka[["<b>Kafka</b> 4.4, KRaft, 1 broker<br/>orders.events<br/>orders.events.dlq"]]
+    loc["<b>Location</b> :8083<br/>GPS ingest, live positions<br/>NearbyCouriers, GetPosition<br/>liveness sweeper, outbox relay"]
+    kafka[["<b>Kafka</b> 4.4, KRaft, 1 broker<br/>orders.events, orders.events.dlq<br/>courier.gps, couriers.events"]]
+    redis[("<b>Redis</b><br/>latest positions (GEO)<br/>Pub/Sub pos.courier.*, pos.ops")]
     odb[("<b>order_db</b><br/>Postgres, role order_svc")]
     pdb[("<b>payment_db</b><br/>Postgres, role payment_svc")]
+    ldb[("<b>location_db</b><br/>Postgres, role location_svc<br/>liveness, outbox")]
 
     client -- "REST + JWT<br/>problem+json errors" --> gw
     gw -- "Connect-RPC (h2c)<br/>OrderService" --> order
@@ -55,9 +61,15 @@ flowchart LR
     kafka -- "payment worker consumes<br/>group order-payment" --> order
     order --> odb
     pay --> pdb
+    courierc -- "WebSocket, bearer subprotocol<br/>GPS points (JSON)" --> gw
+    gw -- "produces courier.gps<br/>key = courier ID, acks=1" --> kafka
+    kafka -- "consumes courier.gps<br/>group location" --> loc
+    loc -- "Lua: store if newer seq,<br/>publish ≤ 1/s" --> redis
+    loc --> ldb
+    loc -- "relay produces couriers.events<br/>key = courier ID" --> kafka
 ```
 
-Also running: **otel-lgtm** (Tempo, Loki, Prometheus and Grafana on :3000), which every Go service sends its traces, logs and metrics to over OTLP; **Kafka UI** on :8090; and **Redis**, which nothing uses yet (planned for rate limits and live positions). Both databases live in one Postgres server, but each service has its own role and database and can't connect to the other's.
+Also running: **otel-lgtm** (Tempo, Loki, Prometheus and Grafana on :3000), which every Go service sends its traces, logs and metrics to over OTLP; and **Kafka UI** on :8090. All three databases live in one Postgres server, but each service has its own role and database and can't connect to the others'. Nothing consumes `couriers.events` or subscribes to the Pub/Sub channels yet: Dispatch and the Gateway's tracking sockets are *planned*.
 
 ### Startup order
 
@@ -68,20 +80,27 @@ One-shot jobs prepare the database and Kafka before the services start. `depends
 flowchart LR
     pg[("Postgres<br/>healthy")] --> om["order-migrate<br/>(goose)"]
     pg --> pm["payment-migrate<br/>(goose)"]
+    pg --> lm["location-migrate<br/>(goose)"]
     k[["Kafka<br/>healthy"]] --> oki["order-kafka-init<br/>creates topics"]
+    k --> lki["location-kafka-init<br/>creates topics"]
+    r[("Redis<br/>healthy")] --> loc["location"]
     pm -- "completed" --> pay["payment<br/>healthy"]
     om -- "completed" --> order["order"]
     oki -- "completed" --> order
     pay -- "healthy" --> order
+    lm -- "completed" --> loc
+    lki -- "completed" --> loc
     order -- "started" --> gw["gateway"]
+    lki -- "completed" --> gw
 ```
 
-The Gateway waits only for Order to have *started*: it answers 503 while Order is down, so it shouldn't be held back by it. The jobs run the service's own image with another command (`order migrate`, `order kafka-init`, `payment migrate`), then exit. Kafka auto-creates no topics: they only ever come from `kafka-init`.
+The Gateway waits only for Order to have *started*: it answers 503 while Order is down, so it shouldn't be held back by it. It needs `courier.gps` to exist before the first GPS point, hence `location-kafka-init`. The jobs run the service's own image with another command (`order migrate`, `order kafka-init`, `payment migrate`, `location migrate`, `location kafka-init`), then exit. Kafka auto-creates no topics: they only ever come from `kafka-init`.
 
 Rules that hold everywhere (SPEC §6):
 
-- **Sync calls (Connect-RPC)** only where the caller needs the answer now: Gateway → Order, Order → Payment.
-- **Every state change other services care about is an event**, written to the **outbox** in the same transaction as the change and published by the relay. Never published straight from a request handler.
+- **Sync calls (Connect-RPC)** only where the caller needs the answer now: Gateway → Order, Order → Payment, and (planned) Dispatch → Location's `NearbyCouriers`.
+- **Every state change other services care about is an event**, written to the **outbox** in the same transaction as the change and published by the relay. Never published straight from a request handler. Order's `orders.events` and Location's `couriers.events` both work this way.
+- **Lossy streams are the exception.** A GPS point (`courier.gps`, Redis Pub/Sub) is replaced by the next one a few seconds later, so it's produced directly, with no outbox, and a lost one is acceptable.
 - **Each service owns its data.** Postgres enforces it: `payment_svc` cannot even connect to `order_db`.
 
 ## 3. Layers inside a service
@@ -92,19 +111,19 @@ Every service has the same shape (SPEC §13). Arrows are "calls / depends on". L
 %%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 flowchart TB
     subgraph svc["services/&lt;name&gt;/"]
-        main["main.go<br/>config, wiring, modes: serve | migrate | healthcheck"]
+        main["main.go<br/>config, wiring, modes: serve | migrate | kafka-init | healthcheck"]
         subgraph internal["internal/&lt;module&gt;/ (one package per module)"]
             rpc["rpc.go — transport<br/>protobuf ⇄ domain types, errors → Connect codes"]
             service["service.go — business rules<br/>validation, decisions<br/>(no HTTP, no RPC, no SQL, no protobuf)"]
             model["model.go — domain types and errors<br/>+ the Store interface"]
-            store["store.go — storage<br/>transactions, through sqlc"]
+            store["store.go — storage<br/>transactions through sqlc, or Redis Lua"]
             dbgen["dbgen/ — generated by sqlc<br/>from db/queries/*.sql"]
         end
     end
     subgraph platform["platform/ — shared, generic, never imports a service"]
         p1["httpx · rpcx · identity · health · run"]
         p2["config · logging · telemetry"]
-        p3["pg · kafka · outbox · consumer · inbox"]
+        p3["pg · redis · kafka · outbox (+ pgoutbox) · consumer · inbox"]
     end
     gen["gen/ — generated from proto/ by buf<br/>(the only thing services share)"]
 
@@ -126,14 +145,19 @@ What each layer may import (enforced by `depguard`):
 | `service.go`, `model.go` | `net/http`, `connectrpc.com`, `gen/`, `jackc/pgx`, `database/sql` | business rules stay testable with in-memory fakes |
 | `platform/**` | anything under `services/` | shared code stays generic |
 | one service | another service's packages | services talk only through `gen/` contracts and Kafka |
+| `simulator/**` | anything under `services/` | it tests the public API, so it may only use it |
 
 The modules today:
 
 | Service | Modules (`internal/`) |
 |---|---|
-| Gateway | `api` (HTTP handlers, problem+json), `auth` (EdDSA JWT, demo users) |
-| Order | `catalog` (restaurants, menus), `ordering` (orders, idempotency, transitions, cancel), `outbox` (Order's outbox store), `payment` (Payment client, worker, sweep: authorize and void) |
+| Gateway | `api` (HTTP handlers, problem+json, the courier WebSocket), `auth` (EdDSA JWT, demo users), `gps` (the `courier.gps` producer) |
+| Order | `catalog` (restaurants, menus), `ordering` (orders, idempotency, transitions, cancel), `payment` (Payment client, worker, sweep: authorize and void) |
 | Payment | `payments` (authorize, capture, void, chaos) |
+| Location | `positions` (GPS ingest, the Redis store and fan-out, the `LocationService` RPC), `liveness` (the sweeper, `courier_liveness`, couriers.events) |
+| Simulator (not a service) | `courier` (a fake courier: demo login, `/ws/courier`, straight-line route, reconnects). It uses only the public API; lint forbids imports from `services/`. |
+
+The outbox's Postgres half (`pgoutbox`) and its advisory lock (`pg.WithLock`) are in `platform/`: Order and Location use the same code, each with its own `outbox` table and lock key.
 
 ## 4. Inside the Order process
 
@@ -169,3 +193,35 @@ Several Order instances can run side by side:
 - **Relay:** only the instance holding a Postgres advisory lock publishes; the others wait to take over.
 - **Consumer:** Kafka spreads the partitions across the instances.
 - **Sweep:** each order is handled under `FOR UPDATE SKIP LOCKED`, so two sweeps never work on the same order.
+
+## 5. Inside the Location process
+
+`location serve` runs four things for its whole lifetime, plus the HTTP server.
+
+```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
+flowchart LR
+    subgraph proc["location serve (one process)"]
+        http["HTTP server<br/>LocationService RPC<br/>/livez /readyz (Redis only)"]
+        ing["GPS ingester<br/>1 goroutine per assigned<br/>courier.gps partition"]
+        sweeper["Liveness sweeper<br/>a tick every 2s, only while it<br/>holds its advisory lock"]
+        relay["Outbox relay<br/>only while it holds<br/>its advisory lock"]
+        rdb[("Redis client")]
+        pool[("pgx pool")]
+        kcl["Kafka clients<br/>(consumer, producer)"]
+    end
+
+    http --> rdb
+    ing --> kcl
+    ing --> rdb
+    sweeper --> rdb
+    sweeper --> pool
+    relay --> pool
+    relay --> kcl
+```
+
+- **The GPS path never touches Postgres.** At one point every 3s per courier, a write per point would be the bottleneck. The ingester runs one Lua script per point in Redis, which stores it if its `seq` is newer, publishes it (throttled) and, if the courier isn't marked as reported live, adds it to `couriers:woke`.
+- **Postgres is only for liveness and its outbox**, so `/readyz` checks Redis alone: a Postgres outage pauses liveness reports (the sweeper and the relay retry), but GPS ingest and the RPCs keep working.
+- **Several instances:** Kafka spreads the `courier.gps` partitions; the sweeper and the relay each run on one instance at a time (two separate advisory locks), and the others wait to take over.
+
+**Shutdown on SIGTERM:** `/readyz` fails → the HTTP server drains → the ingester stops (committing its offsets) → the sweeper and the relay stop → the Kafka client, the pool and Redis close → telemetry is flushed.

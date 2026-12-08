@@ -88,9 +88,9 @@ classDiagram
 
 `worker` depends on the small `processor` interface, not on `*Inbox` itself, so its retry and DLQ logic is unit-tested with a fake (`worker_test.go`). The real `Inbox` is tested against Postgres.
 
-## 2. Event publishing: `platform/outbox` + Order's store
+## 2. Event publishing: `platform/outbox` + `pgoutbox`
 
-The relay is generic; the SQL is Order's (sqlc).
+The relay and its Postgres store are both generic and shared by every service with an outbox (Order, Location). Each service only creates the `outbox` table in its own migrations and picks its own lock key.
 
 ```mermaid
 %%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
@@ -118,22 +118,28 @@ classDiagram
         +Value []byte
         +Headers map~string,string~
     }
-    class OrderOutboxStore {
+    class PgoutboxStore {
         -pool *pgxpool.Pool
         -lockKey int64
         +WithLock(ctx, fn) error
         +Publish(ctx, limit, send) int
     }
     class kgoClient["kgo.Client (franz-go)"]
+    class pg {
+        <<package>>
+        +WithLock(ctx, pool, key, fn) error
+        +ErrLockLost
+    }
 
     Relay --> Store
     Relay --> Producer
     Store ..> OutboxMessage : hands batches of
-    OrderOutboxStore ..|> Store : services/order/internal/outbox
+    PgoutboxStore ..|> Store : platform/outbox/pgoutbox
+    PgoutboxStore ..> pg : WithLock, session advisory lock
     kgoClient ..|> Producer
 ```
 
-`outbox.Write(ctx, tx, …)` is the other half: business transactions call it to add a row, in the same transaction as the change.
+`pgoutbox.Write(ctx, tx, …)` is the other half: business transactions call it to add a row, in the same transaction as the change.
 
 ## 3. The Payment service: `services/payment/internal/payments`
 
@@ -311,3 +317,63 @@ Both turn Payment's answer into a `PaymentResult` with the same function, `resul
 | `FAILED` | declined → `FAILED` (`payment_declined`) |
 | `VOIDED` | failed → `FAILED` (`payment_timeout`) |
 | error `ErrUnknown` | nothing changes; the order stays `PENDING_PAYMENT` |
+
+## 5. The liveness sweeper: `services/location/internal/liveness`
+
+The sweeper sits between two stores, and each is an interface **owned by the sweeper**, listing only what it calls. `*positions.RedisStore` satisfies `Positions` without knowing the interface exists, and the unit tests swap both for in-memory fakes with a fake clock.
+
+```mermaid
+%%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
+classDiagram
+    direction LR
+    class Sweeper {
+        -pos Positions
+        -store Store
+        -now func() Time
+        -opts Options
+        +NewSweeper(Positions, Store, pool, now, log, Options) Sweeper
+        +Run(ctx) error
+        +Tick(ctx) error
+    }
+    class Positions {
+        <<interface>>
+        +Woken(ctx, limit) []UUID
+        +MarkReported(ctx, ids)
+        +AckWoken(ctx, ids)
+        +LastSeen(ctx, ids) map~UUID,Time~
+        +MarkLost(ctx, id, seenBefore) bool
+    }
+    class Store {
+        <<interface>>
+        +States(ctx, ids) map~UUID,State~
+        +Active(ctx) map~UUID,State~
+        +Apply(ctx, Transition) bool
+    }
+    class Transition {
+        +CourierID UUID
+        +From, To State
+        +LastSeen, At Time
+    }
+    class RedisStore["positions.RedisStore"]
+    class PGStore {
+        -pool *pgxpool.Pool
+    }
+    class LivenessRules {
+        <<package>>
+        +Classify(age) State
+        +Event(from, to) string
+    }
+
+    Sweeper --> Positions
+    Sweeper --> Store
+    Sweeper ..> LivenessRules : decides with
+    Store ..> Transition : applies
+    RedisStore ..|> Positions
+    PGStore ..|> Store
+    PGStore ..> LivenessRules : Event picks the outbox event
+```
+
+- **Rules are pure functions.** `Classify` (age → state) and `Event` (move → event or none) hold every business decision and are table-tested without any store.
+- **`Apply` is conditional.** It moves a courier only if it is still in `From`, so a stale decision does nothing instead of corrupting the state.
+- **`Run` vs `Tick`.** `Run` is the production loop: it takes the lock and ticks every 2s. `Tick` is one round, exported so tests drive it step by step with a fake clock instead of sleeping 90 seconds.
+
