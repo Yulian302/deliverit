@@ -21,7 +21,7 @@ Who uses the system and what it depends on.
 %%{init: {"theme": "default", "themeVariables": {"lineColor": "#8b949e", "transitionColor": "#8b949e"}}}%%
 flowchart LR
     customer(["Customer<br/>(curl, later the web app)"])
-    courier(["Courier<br/>(phone, later the web app)"])
+    courier(["Courier<br/>(phone: for now the fake courier CLI)"])
     ops(["Developer / ops"])
     system["DeliverIt<br/>food delivery backend"]
     grafana["Grafana<br/>traces · logs · metrics"]
@@ -145,6 +145,7 @@ What each layer may import (enforced by `depguard`):
 | `service.go`, `model.go` | `net/http`, `connectrpc.com`, `gen/`, `jackc/pgx`, `database/sql` | business rules stay testable with in-memory fakes |
 | `platform/**` | anything under `services/` | shared code stays generic |
 | one service | another service's packages | services talk only through `gen/` contracts and Kafka |
+| `simulator/**` | anything under `services/` | it tests the public API, so it may only use it |
 
 The modules today:
 
@@ -154,6 +155,7 @@ The modules today:
 | Order | `catalog` (restaurants, menus), `ordering` (orders, idempotency, transitions, cancel), `payment` (Payment client, worker, sweep: authorize and void) |
 | Payment | `payments` (authorize, capture, void, chaos) |
 | Location | `positions` (GPS ingest, the Redis store and fan-out, the `LocationService` RPC), `liveness` (the sweeper, `courier_liveness`, couriers.events) |
+| Simulator (not a service) | `courier` (a fake courier: demo login, `/ws/courier`, straight-line route, reconnects). It uses only the public API; lint forbids imports from `services/`. |
 
 The outbox's Postgres half (`pgoutbox`) and its advisory lock (`pg.WithLock`) are in `platform/`: Order and Location use the same code, each with its own `outbox` table and lock key.
 

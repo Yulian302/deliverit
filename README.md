@@ -4,15 +4,16 @@
 
 DeliverIt is a food-delivery platform written in Go. Customers order from restaurants, restaurants prepare the food, and the system sends a nearby courier, with live tracking on a map. It's a learning and portfolio project about production-grade distributed systems: idempotency, a transactional outbox, event-driven services, geo-matching and observability. Understanding every part matters more than adding features.
 
-**Status:** slices 1 and 2 of 8 are done. Customers can place an order (idempotently), and it gets paid asynchronously: the Order service publishes events through a transactional outbox to Kafka, and its payment worker calls a mock payment provider behind retries and a circuit breaker. A sweep reconciles payments whose outcome is unknown, and a cancelled order always has its payment voided. One request can be followed as a single trace from the Gateway, through Kafka, to the Payment service. CI runs lint, tests, generated-code drift checks, a vulnerability scan and an end-to-end smoke test.
+**Status:** slices 1 to 3 of 8 are done. Customers can place an order (idempotently), and it gets paid asynchronously: the Order service publishes events through a transactional outbox to Kafka, and its payment worker calls a mock payment provider behind retries and a circuit breaker. A sweep reconciles payments whose outcome is unknown, and a cancelled order always has its payment voided. Couriers stream GPS over a WebSocket: the Location service keeps their live positions in Redis, answers "who is near this point?", fans positions out for live tracking, and announces when a courier goes online or offline. One request can be followed as a single trace from the Gateway, through Kafka, to the Payment service. CI runs lint, tests, generated-code drift checks, a vulnerability scan and an end-to-end smoke test.
 
 ![One request traced from gateway to order to Postgres](docs/img/slice1-trace.png)
 
 ## Prerequisites
 
 - Docker with Compose v2 (`docker compose`)
-- Go, at the version in [go.mod](go.mod) (only needed to develop, not to run the stack)
+- Go, at the version in [go.mod](go.mod) (to develop; not needed to run the stack)
 - `curl` and `jq` (used by `make smoke`)
+- Go, for `make smoke` too: it runs the fake courier CLI with `go run`
 
 ## Quick start
 
@@ -25,7 +26,7 @@ make clean   # stop the stack and delete its data (fresh database next `make up`
 
 > **Upgrading an existing stack:** each service's database and role are created by [postgres-init.sql](deploy/compose/postgres-init.sql), which Postgres runs only when its volume is new. When a service is added (Payment, for example), run `make clean` once before `make up`.
 
-`make smoke` checks that a search returns the 10 seeded restaurants nearest first and that bad input gets a `400 application/problem+json` response. It places an order with 10 racing duplicate requests (one order, one event), waits for it to be paid, cancels it and checks that its payment was voided. It also checks that the requests show up in Tempo as whole traces (gateway → order → Kafka → payment) with their logs in Loki. It finishes by printing a trace ID so you can open it in Grafana.
+`make smoke` checks that a search returns the 10 seeded restaurants nearest first and that bad input gets a `400 application/problem+json` response. It places an order with 10 racing duplicate requests (one order, one event), waits for it to be paid, cancels it and checks that its payment was voided. A fake courier then streams GPS over the WebSocket, and the test checks that Location stored it, fanned it out, dropped a stale point and announced the courier online. It also checks that the requests show up in Tempo as whole traces (gateway → order → Kafka → payment) with their logs in Loki. It finishes by printing a trace ID so you can open it in Grafana.
 
 Try the API yourself:
 
@@ -93,6 +94,7 @@ The first run creates each service's `.env` from its committed `.env.example`. `
 | [gen/](gen/) | Code generated from `proto/` (committed; checked by `make gen-check`) |
 | [api/](api/) | OpenAPI description of the public HTTP API |
 | [deploy/](deploy/) | Docker Compose stack for local runs |
+| [simulator/](simulator/) | A fake courier CLI that uses only the public API (demo login + `/ws/courier`); it grows into the load simulator in slice 4 |
 | [scripts/](scripts/) | End-to-end smoke test |
 | [tools/](tools/) | Pinned dev tools (buf, protoc plugins, goose) in their own Go module |
 | [docs/](docs/) | Design spec, [architecture diagrams](docs/architecture/README.md) and implementation plans |
@@ -105,7 +107,7 @@ The MVP is built in thin vertical slices. Each one runs end to end before the ne
 |---|---|---|
 | 1 | Walking skeleton | ✅ Done |
 | 2 | Place order + payment: idempotency keys, outbox → Kafka, async payment, circuit breaker | ✅ Done |
-| 3 | Courier location: GPS ingest, Redis GEO, live fan-out, liveness | In progress (4 of 5 tasks) |
+| 3 | Courier location: GPS ingest, Redis GEO, live fan-out, liveness | ✅ Done |
 | 4 | Simulator + ops map | Planned |
 | 5 | Dispatch: offers with expiry, atomic accept, leader lease | Planned |
 | 6 | Web app: customer, restaurant and courier views | Planned |
@@ -192,6 +194,55 @@ curl -s -H 'Content-Type: application/json' -d "{\"orderId\":\"$id\"}" \
 ```
 
 Now cancel with Payment stopped (`docker compose … stop payment`): the cancel still answers `CANCELLED` at once. Start Payment again, and within a minute the sweep voids the payment (`void sweep voided payment of cancelled order` in the logs). Cancelling a delivered or failed order is a `409 order_not_cancellable`.
+
+### Slice 3: courier location
+
+Couriers stream their position, and the system always knows where each one is, who is near a point, and who has gone silent, without ever writing a GPS point to Postgres.
+
+- **Courier WebSocket:** `GET /ws/courier` on the Gateway. The token travels in the subprotocol list (`bearer, <jwt>`), so it never appears in a URL or access log. Each point goes to Kafka `courier.gps`, keyed by the token's courier ([api/websocket.md](api/websocket.md)).
+- **GPS ingest:** Location consumes `courier.gps` and stores each point in Redis (a per-courier hash and a GEO set) in one Lua script that drops late or repeated points (`seq` not above the stored one).
+- **Live fan-out:** the same script publishes the point on Redis Pub/Sub `pos.courier.<id>` (at most once a second per courier) and `pos.ops` (every 5s), for live tracking and the ops map.
+- **Queries:** `LocationService.NearbyCouriers` (nearest first, only couriers seen in the last 90s) and `GetPosition`, over Connect on :8083. Dispatch will use them in slice 5.
+- **Liveness:** a sweeper (one active instance, by advisory lock) marks a courier suspect after 30s without GPS and lost after 90s. `courier.online` and `courier.offline` go to `couriers.events` through Location's own transactional outbox.
+- **Fake courier:** [simulator/cmd/fakecourier](simulator/cmd/fakecourier/main.go) logs in as a demo courier and streams GPS like a phone, reconnecting when the Gateway restarts.
+
+#### Demos
+
+Start the stack (`make up`) and a courier (Andrii, `…b1`), moving north-east from Khreshchatyk at 25 km/h, one point every 3s, until Ctrl-C:
+
+```bash
+go run ./simulator/cmd/fakecourier          # -h for the flags
+```
+
+**1. Its position, and who is nearby.** In another terminal:
+
+```bash
+loc() { curl -s -H 'Content-Type: application/json' -d "$2" http://localhost:8083/deliverit.location.v1.LocationService/$1; }
+loc GetPosition '{"courierId":"0193a1b1-0000-7000-8000-0000000000b1"}' | jq .position
+loc NearbyCouriers '{"lat":50.4501,"lng":30.5234,"radiusM":2000}' | jq '.couriers[] | {id: .position.courierId, distanceM}'
+```
+
+In Kafka UI (http://localhost:8090), topic `couriers.events` has a `courier.online` record keyed by the courier's ID, a couple of seconds after its first point.
+
+**2. Live fan-out is throttled.** Watch the courier's channel while it sends a point every 300ms; at most one message a second comes through:
+
+```bash
+go run ./simulator/cmd/fakecourier -every 300ms                       # terminal 1
+docker compose -f deploy/compose/docker-compose.yml exec redis \
+  redis-cli SUBSCRIBE pos.courier.0193a1b1-0000-7000-8000-0000000000b1  # terminal 2
+```
+
+**3. Stale points are dropped.** Send one point with an old sequence number. `GetPosition` doesn't change:
+
+```bash
+go run ./simulator/cmd/fakecourier -seq 1 -points 1
+```
+
+(Each run starts `seq` at the current time in milliseconds, so a new run always continues above the last one, the way a phone keeps its counter.)
+
+**4. A courier goes silent.** Stop the courier with Ctrl-C. About 30s later it is suspect (no event: nobody needs to know yet); after 90s it is lost, and `couriers.events` gets `courier.offline`. Start it again: `courier.online`. The records' envelopes carry versions 1, 2, 3, so a consumer can tell their order.
+
+**5. The Gateway restarts.** With a courier running, `docker compose -f deploy/compose/docker-compose.yml restart gateway`. The CLI prints `the Gateway closed the socket: 1012`, reconnects, and keeps counting `seq`; no point is out of order.
 
 How it all fits together, as diagrams: [docs/architecture/](docs/architecture/README.md).
 
