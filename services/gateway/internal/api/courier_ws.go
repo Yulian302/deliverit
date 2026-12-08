@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -154,21 +153,11 @@ func (h *CourierSocket) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		slog.String("duration", time.Since(start).Round(time.Millisecond).String()))
 }
 
-// authenticate checks the token from the subprotocol list before the
-// upgrade and answers 401/403 itself. Nothing here logs the token.
+// authenticate checks the token and the courier role before the upgrade
+// and answers 401/403 itself.
 func (h *CourierSocket) authenticate(w http.ResponseWriter, r *http.Request) (uuid.UUID, time.Time, bool) {
-	token, ok := bearerFromSubprotocols(r)
+	id, expires, ok := authenticateSocket(w, r, h.iss, identity.RoleCourier, "only couriers stream GPS")
 	if !ok {
-		unauthenticated(w, `offer the subprotocols "bearer, <token>"`)
-		return uuid.Nil, time.Time{}, false
-	}
-	id, expires, err := h.iss.VerifyUntil(token)
-	if err != nil {
-		unauthenticated(w, "token is invalid or expired")
-		return uuid.Nil, time.Time{}, false
-	}
-	if id.Role != identity.RoleCourier {
-		WriteProblem(w, http.StatusForbidden, CodeForbidden, "only couriers stream GPS")
 		return uuid.Nil, time.Time{}, false
 	}
 	courierID, err := uuid.Parse(id.UserID)
@@ -178,21 +167,6 @@ func (h *CourierSocket) authenticate(w http.ResponseWriter, r *http.Request) (uu
 		return uuid.Nil, time.Time{}, false
 	}
 	return courierID, expires, true
-}
-
-// bearerFromSubprotocols returns <token> from "Sec-WebSocket-Protocol:
-// bearer, <token>" (one header or several).
-func bearerFromSubprotocols(r *http.Request) (string, bool) {
-	var protos []string
-	for _, v := range r.Header.Values("Sec-WebSocket-Protocol") {
-		for p := range strings.SplitSeq(v, ",") {
-			protos = append(protos, strings.TrimSpace(p))
-		}
-	}
-	if len(protos) != 2 || protos[0] != bearerProtocol || protos[1] == "" {
-		return "", false
-	}
-	return protos[1], true
 }
 
 // session runs one socket until it closes and returns the close code (-1
@@ -215,7 +189,7 @@ func (h *CourierSocket) session(ctx context.Context, c *websocket.Conn, courierI
 			_ = c.Close(StatusTokenExpired, "token expired, log in again")
 		}
 	})
-	wg.Go(func() { h.ping(ctx, c) })
+	wg.Go(func() { ping(ctx, c, h.opts.PingInterval, h.opts.PongTimeout) })
 
 	var last time.Time
 	for {
@@ -248,29 +222,6 @@ func (h *CourierSocket) session(ctx context.Context, c *websocket.Conn, courierI
 			} else {
 				h.counts.invalid.Add(1) // only a marshal failure gets here
 			}
-		}
-	}
-}
-
-// ping pings every PingInterval; a pong not back within PongTimeout means
-// the phone is gone (out of coverage, app killed) and the socket is dropped.
-func (h *CourierSocket) ping(ctx context.Context, c *websocket.Conn) {
-	t := time.NewTicker(h.opts.PingInterval)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-		pctx, cancel := context.WithTimeout(ctx, h.opts.PongTimeout)
-		err := c.Ping(pctx)
-		cancel()
-		if err != nil {
-			if ctx.Err() == nil {
-				_ = c.CloseNow()
-			}
-			return
 		}
 	}
 }
