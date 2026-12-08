@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -26,17 +27,20 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
+	"github.com/Yulian302/deliverit/gen/deliverit/location/v1/locationv1connect"
 	"github.com/Yulian302/deliverit/gen/deliverit/order/v1/orderv1connect"
 	"github.com/Yulian302/deliverit/platform/config"
 	"github.com/Yulian302/deliverit/platform/health"
 	"github.com/Yulian302/deliverit/platform/httpx"
 	"github.com/Yulian302/deliverit/platform/identity"
 	"github.com/Yulian302/deliverit/platform/logging"
+	"github.com/Yulian302/deliverit/platform/redis"
 	"github.com/Yulian302/deliverit/platform/run"
 	"github.com/Yulian302/deliverit/platform/telemetry"
 	"github.com/Yulian302/deliverit/services/gateway/internal/api"
 	"github.com/Yulian302/deliverit/services/gateway/internal/auth"
 	"github.com/Yulian302/deliverit/services/gateway/internal/gps"
+	"github.com/Yulian302/deliverit/services/gateway/internal/ops"
 )
 
 // settings is the Gateway's configuration.
@@ -56,6 +60,12 @@ type settings struct {
 	// WSOriginPatterns are the browser origins allowed to open WebSockets
 	// besides the Gateway's own host, e.g. "localhost:3000" for the web app.
 	WSOriginPatterns []string `env:"WS_ORIGIN_PATTERNS" envSeparator:","`
+	// RedisURL is for Pub/Sub only (pos.ops for the ops map); the Gateway
+	// never reads Location's keys.
+	RedisURL string `env:"REDIS_URL,required,notEmpty"`
+	// LocationURL is the Location service's base URL (ListCouriers, for the
+	// ops map's snapshot).
+	LocationURL string `env:"LOCATION_URL,required,notEmpty"`
 }
 
 const (
@@ -73,6 +83,11 @@ const (
 	// socketDrainTimeout bounds, after the HTTP server has drained, waiting
 	// for the WebSockets' close handshakes and then the GPS producer's flush.
 	socketDrainTimeout = 5 * time.Second
+	// opsFlushEvery is how often the ops hub sends an update frame, and
+	// opsQueue how many frames an ops socket may fall behind (8s) before
+	// it is dropped.
+	opsFlushEvery = time.Second
+	opsQueue      = 8
 )
 
 func main() {
@@ -151,14 +166,46 @@ func serve(ctx context.Context, cfg settings, log *slog.Logger) (err error) {
 		return err
 	}
 
+	location, err := newLocationClient(cfg.LocationURL)
+	if err != nil {
+		return err
+	}
+	rdb, err := redis.Connect(cfg.RedisURL)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rdb.Close() }()
+
 	producer, err := gps.NewProducer(cfg.KafkaBrokers, log)
 	if err != nil {
 		return err
 	}
-	sockets := api.NewSockets()
+	// The ops map's feed: the hub merges positions from Redis and events
+	// from Kafka into one frame a second. All three run until serve
+	// returns; the deferred cancel and Wait below stop them after the
+	// sockets are closed.
+	hub := ops.NewHub(time.Now, opsQueue)
+	events, err := ops.NewEvents(cfg.KafkaBrokers, hub, log)
+	if err != nil {
+		producer.Close()
+		return err
+	}
+	bgCtx, stopBackground := context.WithCancel(context.WithoutCancel(ctx))
+	var background sync.WaitGroup
+	defer func() {
+		stopBackground()
+		background.Wait()
+	}()
+	background.Go(func() { hub.Run(bgCtx, opsFlushEvery) })
+	background.Go(func() { _ = ops.RunPositions(bgCtx, rdb, hub, log) })
+	background.Go(func() { _ = events.Run(bgCtx) })
+
+	sockets, opsSockets := api.NewSockets(), api.NewSockets()
 	courierSocket := api.NewCourierSocketHandler(issuer, producer, sockets, log,
 		api.CourierSocketOptions{OriginPatterns: cfg.WSOriginPatterns})
-	if err := registerGPSMetrics(producer, courierSocket); err != nil {
+	opsSocket := api.NewOpsSocketHandler(issuer, hub, location, opsSockets, log,
+		api.OpsSocketOptions{OriginPatterns: cfg.WSOriginPatterns})
+	if err := registerMetrics(producer, courierSocket, opsSocket, hub); err != nil {
 		producer.Close()
 		return err
 	}
@@ -167,8 +214,9 @@ func serve(ctx context.Context, cfg settings, log *slog.Logger) (err error) {
 	defer func() {
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), socketDrainTimeout)
 		defer cancel()
-		if werr := sockets.Wait(dctx); werr != nil {
-			log.Warn("websockets still open at exit", slog.Int64("open", courierSocket.Counts().Open))
+		if werr := errors.Join(sockets.Wait(dctx), opsSockets.Wait(dctx)); werr != nil {
+			log.Warn("websockets still open at exit",
+				slog.Int64("courier", courierSocket.Counts().Open), slog.Int64("ops", opsSocket.Open()))
 		}
 		// A warning, not an exit error: GPS points are allowed to be lost
 		// (SPEC §7.5), and with Kafka down this flush can never finish.
@@ -210,28 +258,35 @@ func serve(ctx context.Context, cfg settings, log *slog.Logger) (err error) {
 	// WebSockets get their own, shorter chain: no Deadline (a socket lives
 	// for hours, the 5s limit would kill it) and no Authenticate (the token
 	// comes in the subprotocol list; the handler checks it before upgrading).
-	ws := httpx.Chain(telemetry.Route(courierSocket),
-		httpx.RequestID,
-		httpx.AccessLog(log),
-		httpx.Recover(log),
-	)
-	handler := telemetry.PublicHTTPHandler(routes(appChain, ws), cfg.ServiceName)
+	wsChain := func(h http.Handler) http.Handler {
+		return httpx.Chain(telemetry.Route(h),
+			httpx.RequestID,
+			httpx.AccessLog(log),
+			httpx.Recover(log),
+		)
+	}
+	handler := telemetry.PublicHTTPHandler(routes(appChain, map[string]http.Handler{
+		courierSocketPath: wsChain(courierSocket),
+		opsSocketPath:     wsChain(opsSocket),
+	}), cfg.ServiceName)
 
 	srv := httpx.NewServer(cfg.HTTPAddr, health.WithProbes(hc, handler))
 	// Shutdown doesn't see hijacked connections; this closes them with
 	// 1012 "reconnect" as soon as shutdown starts (SPEC §8 shutdown order).
 	srv.RegisterOnShutdown(sockets.CloseAll)
+	srv.RegisterOnShutdown(opsSockets.CloseAll)
 	return run.ServeHTTP(ctx, log, srv, hc, cfg.ShutdownGrace)
 }
 
-// registerGPSMetrics exports gateway.gps.points{result} and
-// gateway.ws.connections from the producer's and the socket's counts.
-func registerGPSMetrics(p *gps.Producer, h *api.CourierSocket) error {
+// registerMetrics exports gateway.gps.points{result},
+// gateway.ws.connections{route} and gateway.ops.dropped from the producer's,
+// the sockets' and the hub's counts.
+func registerMetrics(p *gps.Producer, courier *api.CourierSocket, opsSocket *api.OpsSocket, hub *ops.Hub) error {
 	m := otel.Meter("github.com/Yulian302/deliverit/services/gateway")
 	_, err := m.Int64ObservableCounter("gateway.gps.points",
 		metric.WithDescription("Courier GPS points, by result: produced, invalid, rate, buffer, failed"),
 		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
-			pc, sc := p.Counts(), h.Counts()
+			pc, sc := p.Counts(), courier.Counts()
 			for result, n := range map[string]int64{
 				"produced": pc.Produced, "failed": pc.Failed, "buffer": pc.Buffer,
 				"invalid": sc.Invalid, "rate": sc.Rate,
@@ -244,13 +299,23 @@ func registerGPSMetrics(p *gps.Producer, h *api.CourierSocket) error {
 		return fmt.Errorf("register gps metrics: %w", err)
 	}
 	_, err = m.Int64ObservableUpDownCounter("gateway.ws.connections",
-		metric.WithDescription("Open courier WebSockets"),
+		metric.WithDescription("Open WebSockets, by route: courier, ops"),
 		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
-			o.Observe(h.Counts().Open)
+			o.Observe(courier.Counts().Open, metric.WithAttributes(attribute.String("route", "courier")))
+			o.Observe(opsSocket.Open(), metric.WithAttributes(attribute.String("route", "ops")))
 			return nil
 		}))
 	if err != nil {
 		return fmt.Errorf("register ws metrics: %w", err)
+	}
+	_, err = m.Int64ObservableCounter("gateway.ops.dropped",
+		metric.WithDescription("Ops sockets closed for falling too far behind (1013)"),
+		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
+			o.Observe(hub.Counts().Dropped)
+			return nil
+		}))
+	if err != nil {
+		return fmt.Errorf("register ops metrics: %w", err)
 	}
 	return nil
 }
@@ -282,21 +347,44 @@ func newOrderClient(baseURL string) (orderv1connect.OrderServiceClient, error) {
 	return orderv1connect.NewOrderServiceClient(httpClient, baseURL, connect.WithInterceptors(tracing, identity.Interceptor())), nil
 }
 
-// courierSocketPath is the courier's GPS WebSocket (api/websocket.md).
-const courierSocketPath = "/ws/courier"
+// newLocationClient builds the Connect client for the Location service,
+// like newOrderClient but without identity headers: ListCouriers is asked
+// on the Gateway's own behalf, after the socket checked the ops role.
+func newLocationClient(baseURL string) (locationv1connect.LocationServiceClient, error) {
+	tracing, err := otelconnect.NewInterceptor()
+	if err != nil {
+		return nil, fmt.Errorf("otelconnect: %w", err)
+	}
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	httpClient := &http.Client{Transport: &http.Transport{
+		Protocols:   protocols,
+		DialContext: (&net.Dialer{Timeout: upstreamDialTimeout}).DialContext,
+	}}
+	return locationv1connect.NewLocationServiceClient(httpClient, baseURL, connect.WithInterceptors(tracing)), nil
+}
 
-// routes sends the WebSocket path to ws and everything else to app.
+// The WebSocket routes (api/websocket.md).
+const (
+	courierSocketPath = "/ws/courier" // a courier's GPS stream
+	opsSocketPath     = "/ws/ops"     // the ops map's live feed
+)
+
+// routes sends each WebSocket path to its handler in sockets, and
+// everything else to app.
 //
 // Not one ServeMux in front of both: a mux sets its pattern on the request
 // it receives, here the tracing handler's own, and otelhttp names the span
 // after that pattern once the handler returns. A catch-all "/" for app
 // would rename every app span "GET /", overwriting what telemetry.Route set.
 // The WebSocket's own mux is fine: its pattern is the route.
-func routes(app, ws http.Handler) http.Handler {
+func routes(app http.Handler, sockets map[string]http.Handler) http.Handler {
 	wsMux := http.NewServeMux()
-	wsMux.Handle("GET "+courierSocketPath, ws)
+	for path, h := range sockets {
+		wsMux.Handle("GET "+path, h)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == courierSocketPath {
+		if _, ok := sockets[r.URL.Path]; ok {
 			wsMux.ServeHTTP(w, r)
 			return
 		}

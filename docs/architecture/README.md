@@ -1,6 +1,6 @@
 # DeliverIt architecture
 
-How the system works today (slice 2, plus slice 3's Location service: courier GPS, live positions and liveness), drawn at different levels. The design and its reasons are in [SPEC.md](../SPEC.md); these pages show what is **built**. Parts the spec plans but that don't exist yet (Dispatch, the Gateway's tracking and ops sockets, the web app) are left out or marked *planned*.
+How the system works today (slice 2, plus slice 3's Location service: courier GPS, live positions and liveness, and slice 4's ops feed), drawn at different levels. The design and its reasons are in [SPEC.md](../SPEC.md); these pages show what is **built**. Parts the spec plans but that don't exist yet (Dispatch, the Gateway's tracking socket, the web app) are left out or marked *planned*.
 
 | Page | What it shows |
 |---|---|
@@ -44,10 +44,11 @@ Everything `make up` starts ([docker-compose.yml](../../deploy/compose/docker-co
 flowchart LR
     client(["Client"])
     courierc(["Courier app"])
-    gw["<b>Gateway</b> :8080<br/>public REST API, /ws/courier<br/>JWT check, demo login"]
+    opsc(["Ops map"])
+    gw["<b>Gateway</b> :8080<br/>public REST API, /ws/courier, /ws/ops<br/>JWT check, demo login"]
     order["<b>Order</b> :8081<br/>catalog, orders, idempotency, cancel<br/>outbox relay, payment worker, sweep"]
     pay["<b>Payment</b> :8082<br/>mock payment provider<br/>(chaos settings)"]
-    loc["<b>Location</b> :8083<br/>GPS ingest, live positions<br/>NearbyCouriers, GetPosition<br/>liveness sweeper, outbox relay"]
+    loc["<b>Location</b> :8083<br/>GPS ingest, live positions<br/>NearbyCouriers, GetPosition, ListCouriers<br/>liveness sweeper, outbox relay"]
     kafka[["<b>Kafka</b> 4.4, KRaft, 1 broker<br/>orders.events, orders.events.dlq<br/>courier.gps, couriers.events"]]
     redis[("<b>Redis</b><br/>latest positions (GEO)<br/>Pub/Sub pos.courier.*, pos.ops")]
     odb[("<b>order_db</b><br/>Postgres, role order_svc")]
@@ -67,9 +68,13 @@ flowchart LR
     loc -- "Lua: store if newer seq,<br/>publish ≤ 1/s" --> redis
     loc --> ldb
     loc -- "relay produces couriers.events<br/>key = courier ID" --> kafka
+    opsc -- "WebSocket /ws/ops<br/>snapshot, then 1 update/s" --> gw
+    gw -- "ListCouriers (snapshot)" --> loc
+    redis -- "Pub/Sub pos.ops" --> gw
+    kafka -- "reads couriers.events<br/>no group, from the end" --> gw
 ```
 
-Also running: **otel-lgtm** (Tempo, Loki, Prometheus and Grafana on :3000), which every Go service sends its traces, logs and metrics to over OTLP; and **Kafka UI** on :8090. All three databases live in one Postgres server, but each service has its own role and database and can't connect to the others'. Nothing consumes `couriers.events` or subscribes to the Pub/Sub channels yet: Dispatch and the Gateway's tracking sockets are *planned*.
+Also running: **otel-lgtm** (Tempo, Loki, Prometheus and Grafana on :3000), which every Go service sends its traces, logs and metrics to over OTLP; and **Kafka UI** on :8090. All three databases live in one Postgres server, but each service has its own role and database and can't connect to the others'. The Gateway reads `couriers.events` and subscribes to `pos.ops` for the ops map (`/ws/ops`, [websocket.md](../../api/websocket.md)): every instance sees every message, so it reads Kafka without a consumer group, from the end. `pos.courier.*` has no subscriber yet: the customer's tracking socket is *planned*, and so is Dispatch, which will consume `couriers.events`.
 
 ### Startup order
 
@@ -94,7 +99,7 @@ flowchart LR
     lki -- "completed" --> gw
 ```
 
-The Gateway waits only for Order to have *started*: it answers 503 while Order is down, so it shouldn't be held back by it. It needs `courier.gps` to exist before the first GPS point, hence `location-kafka-init`. The jobs run the service's own image with another command (`order migrate`, `order kafka-init`, `payment migrate`, `location migrate`, `location kafka-init`), then exit. Kafka auto-creates no topics: they only ever come from `kafka-init`.
+The Gateway waits only for Order, Location and Redis to have *started*: it answers 503 while Order is down, and the ops map just goes without data while Location or Redis is, so none of them should hold it back. It needs `courier.gps` and `couriers.events` to exist, hence `location-kafka-init`. The jobs run the service's own image with another command (`order migrate`, `order kafka-init`, `payment migrate`, `location migrate`, `location kafka-init`), then exit. Kafka auto-creates no topics: they only ever come from `kafka-init`.
 
 Rules that hold everywhere (SPEC §6):
 
@@ -151,10 +156,10 @@ The modules today:
 
 | Service | Modules (`internal/`) |
 |---|---|
-| Gateway | `api` (HTTP handlers, problem+json, the courier WebSocket), `auth` (EdDSA JWT, demo users, 1,000 generated sim couriers), `gps` (the `courier.gps` producer) |
+| Gateway | `api` (HTTP handlers, problem+json, the courier and ops WebSockets), `auth` (EdDSA JWT, demo users, 1,000 generated sim couriers), `gps` (the `courier.gps` producer), `ops` (the ops hub: `pos.ops` and `couriers.events` in, one update frame a second out) |
 | Order | `catalog` (restaurants, menus), `ordering` (orders, idempotency, transitions, cancel), `payment` (Payment client, worker, sweep: authorize and void) |
 | Payment | `payments` (authorize, capture, void, chaos) |
-| Location | `positions` (GPS ingest, the Redis store and fan-out, the `LocationService` RPC), `liveness` (the sweeper, `courier_liveness`, couriers.events) |
+| Location | `positions` (GPS ingest, the Redis store and fan-out, the `LocationService` RPC, including `ListCouriers` for the ops snapshot), `liveness` (the sweeper, `courier_liveness`, couriers.events) |
 | Simulator (not a service) | `courier` (one fake courier: demo login, `/ws/courier`, a straight-line route that can bounce inside a box, reconnects, silences, events), `fleet` (runs up to 1,000 couriers with staggered starts and the `steady` / `courier-dropout` scenarios, and turns their events into OTel metrics). It uses only the public API; lint forbids imports from `services/`. |
 
 The outbox's Postgres half (`pgoutbox`) and its advisory lock (`pg.WithLock`) are in `platform/`: Order and Location use the same code, each with its own `outbox` table and lock key.

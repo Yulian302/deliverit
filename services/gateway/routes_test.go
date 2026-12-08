@@ -24,11 +24,15 @@ func TestRoutes_SpansNamedAfterTheRoute(t *testing.T) {
 	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	app := http.NewServeMux()
 	app.Handle("GET /v1/restaurants", telemetry.Route(ok))
-	h := telemetry.PublicHTTPHandler(routes(httpx.Chain(app, httpx.RequestID), telemetry.Route(ok)), "gateway")
+	h := telemetry.PublicHTTPHandler(routes(httpx.Chain(app, httpx.RequestID), map[string]http.Handler{
+		courierSocketPath: telemetry.Route(ok),
+		opsSocketPath:     telemetry.Route(ok),
+	}), "gateway")
 
 	for _, c := range []struct{ method, path, span string }{
 		{http.MethodGet, "/v1/restaurants", "GET /v1/restaurants"},
 		{http.MethodGet, courierSocketPath, "GET " + courierSocketPath},
+		{http.MethodGet, opsSocketPath, "GET " + opsSocketPath},
 	} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(c.method, c.path, nil))
