@@ -293,3 +293,81 @@ func TestStore_NearbyStaleDontCrowdOutLive(t *testing.T) {
 }
 
 func timestamppbOf(t time.Time) *timestamppb.Timestamp { return timestamppb.New(t) }
+
+// The Recent tests share Redis with every other test here, so each uses
+// times far after theirs: Recent returns everything seen since a time.
+// The truncation test uses the latest times of all, so its newest couriers
+// are the newest overall; the others keep only their own IDs.
+
+func ownIDs(got []positions.Seen, ids ...uuid.UUID) []positions.Seen {
+	keep := map[uuid.UUID]bool{}
+	for _, id := range ids {
+		keep[id] = true
+	}
+	var out []positions.Seen
+	for _, s := range got {
+		if keep[s.Position.CourierID] {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func TestStore_RecentNewestFirstAndWindow(t *testing.T) {
+	s := positions.NewRedisStore(rdb)
+	t0 := now.Add(1000 * time.Hour).Truncate(time.Millisecond)
+	a, b, c := uuid.New(), uuid.New(), uuid.New()
+	pb := positions.Position{CourierID: b, Lat: 50.41, Lng: 30.51, Seq: 4, TS: t0.Add(-5*time.Minute - time.Second)}
+	save(t, s, positions.Position{CourierID: a, Lat: 50.4, Lng: 30.5, Seq: 1, TS: t0.Add(-20 * time.Minute)}, t0.Add(-20*time.Minute))
+	save(t, s, pb, t0.Add(-5*time.Minute))
+	save(t, s, positions.Position{CourierID: c, Lat: 50.42, Lng: 30.52, Seq: 9, TS: t0.Add(-time.Minute)}, t0.Add(-time.Minute))
+
+	got, truncated, err := s.Recent(context.Background(), t0.Add(-10*time.Minute), 100)
+	if err != nil || truncated {
+		t.Fatalf("Recent: truncated %v, %v", truncated, err)
+	}
+	mine := ownIDs(got, a, b, c)
+	if len(mine) != 2 || mine[0].Position.CourierID != c || mine[1].Position.CourierID != b {
+		t.Fatalf("Recent = %+v; want %s then %s, not %s (20 min ago)", mine, c, b, a)
+	}
+	if mine[1].Position != pb || !mine[1].LastSeen.Equal(t0.Add(-5*time.Minute)) {
+		t.Errorf("b = %+v; want the exact stored point %+v, last seen 5 min ago", mine[1], pb)
+	}
+}
+
+func TestStore_RecentTruncates(t *testing.T) {
+	s := positions.NewRedisStore(rdb)
+	t0 := now.Add(9000 * time.Hour).Truncate(time.Millisecond)
+	var ids []uuid.UUID
+	for i := range 3 {
+		id := uuid.New()
+		ids = append(ids, id)
+		seen := t0.Add(time.Duration(i) * time.Second)
+		save(t, s, positions.Position{CourierID: id, Lat: 50.4, Lng: 30.5, Seq: 1, TS: seen}, seen)
+	}
+	got, truncated, err := s.Recent(context.Background(), t0.Add(-time.Second), 2)
+	if err != nil || !truncated {
+		t.Fatalf("Recent: truncated %v, %v; want truncated", truncated, err)
+	}
+	if len(got) != 2 || got[0].Position.CourierID != ids[2] || got[1].Position.CourierID != ids[1] {
+		t.Fatalf("Recent = %+v; want the 2 newest: %s, %s", got, ids[2], ids[1])
+	}
+}
+
+func TestStore_RecentSkipsMissingHash(t *testing.T) {
+	s := positions.NewRedisStore(rdb)
+	t0 := now.Add(2000 * time.Hour).Truncate(time.Millisecond)
+	kept, gone := uuid.New(), uuid.New()
+	save(t, s, positions.Position{CourierID: kept, Lat: 50.4, Lng: 30.5, Seq: 1, TS: t0}, t0)
+	save(t, s, positions.Position{CourierID: gone, Lat: 50.4, Lng: 30.5, Seq: 1, TS: t0}, t0)
+	if err := rdb.Del(context.Background(), "courier:"+gone.String()).Err(); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := s.Recent(context.Background(), t0.Add(-time.Second), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mine := ownIDs(got, kept, gone); len(mine) != 1 || mine[0].Position.CourierID != kept {
+		t.Fatalf("Recent = %+v; want only %s (the other has no hash)", mine, kept)
+	}
+}

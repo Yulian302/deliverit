@@ -133,6 +133,33 @@ end
 return out
 `)
 
+// recentScript lists the couriers seen since a time, most recently seen
+// first, with their exact stored points. Like nearbyScript it reads the
+// courier hashes by name (one Redis, not Cluster). A courier whose hash is
+// missing (a half-restored Redis) is skipped.
+//
+// KEYS: LastSeenKey.
+// ARGV: seen-since ms, limit.
+// Returns {rows, truncated (0/1)}; a row is {courier ID, lat, lng, seq, ts
+// ms, last_seen ms}.
+var recentScript = goredis.NewScript(`
+local limit = tonumber(ARGV[2])
+local ids = redis.call('ZREVRANGEBYSCORE', KEYS[1], '+inf', ARGV[1], 'LIMIT', 0, limit + 1)
+local truncated = 0
+if #ids > limit then
+  truncated = 1
+  table.remove(ids)
+end
+local out = {}
+for _, id in ipairs(ids) do
+  local h = redis.call('HMGET', 'courier:' .. id, 'lat', 'lng', 'seq', 'ts', 'last_seen')
+  if h[1] then
+    table.insert(out, {id, h[1], h[2], h[3], h[4], h[5]})
+  end
+end
+return {out, truncated}
+`)
+
 // markLostScript removes a courier's reported flag, so its next point wakes
 // it, but only if its latest point is still older than seen-before: a point
 // that arrived after the sweeper read last_seen wins, and the courier is
@@ -319,32 +346,82 @@ func (s *RedisStore) Nearby(ctx context.Context, q NearbyQuery, seenSince time.T
 	return out, nil
 }
 
+// Recent implements Store with recentScript.
+func (s *RedisStore) Recent(ctx context.Context, seenSince time.Time, limit int) ([]Seen, bool, error) {
+	res, err := recentScript.Run(ctx, s.c, []string{LastSeenKey}, seenSince.UnixMilli(), limit).Slice()
+	if err != nil {
+		return nil, false, fmt.Errorf("positions store: recent: %w", err)
+	}
+	if len(res) != 2 {
+		return nil, false, fmt.Errorf("positions store: recent: unexpected reply %v", res)
+	}
+	rows, ok1 := res[0].([]any)
+	truncated, ok2 := res[1].(int64)
+	if !ok1 || !ok2 {
+		return nil, false, fmt.Errorf("positions store: recent: unexpected reply %v", res)
+	}
+	out := make([]Seen, 0, len(rows))
+	for _, r := range rows {
+		f, err := scriptRow(r, 6)
+		if err != nil {
+			return nil, false, fmt.Errorf("positions store: recent: %w", err)
+		}
+		seen, err := parseSeen(f[0], f[1:])
+		if err != nil {
+			return nil, false, fmt.Errorf("positions store: recent: %w", err)
+		}
+		out = append(out, seen)
+	}
+	return out, truncated == 1, nil
+}
+
 // parseNearby reads one nearbyScript row.
 func parseNearby(row any) (NearbyCourier, error) {
-	f, ok := row.([]any)
-	if !ok || len(f) != 7 {
-		return NearbyCourier{}, fmt.Errorf("unexpected row %v", row)
+	f, err := scriptRow(row, 7)
+	if err != nil {
+		return NearbyCourier{}, err
 	}
-	str := make([]string, len(f))
-	for i, v := range f {
-		if str[i], ok = v.(string); !ok {
-			return NearbyCourier{}, fmt.Errorf("unexpected row %v", row)
-		}
-	}
-	id, err0 := uuid.Parse(str[0])
-	dist, err1 := strconv.ParseFloat(str[1], 64)
-	lat, err2 := strconv.ParseFloat(str[2], 64)
-	lng, err3 := strconv.ParseFloat(str[3], 64)
-	seq, err4 := strconv.ParseInt(str[4], 10, 64)
-	ts, err5 := strconv.ParseInt(str[5], 10, 64)
-	seen, err6 := strconv.ParseInt(str[6], 10, 64)
-	if err := errors.Join(err0, err1, err2, err3, err4, err5, err6); err != nil {
+	dist, err := strconv.ParseFloat(f[1], 64)
+	if err != nil {
 		return NearbyCourier{}, fmt.Errorf("corrupt row %v: %w", row, err)
 	}
-	return NearbyCourier{
-		Position:  Position{CourierID: id, Lat: lat, Lng: lng, Seq: seq, TS: time.UnixMilli(ts).UTC()},
-		LastSeen:  time.UnixMilli(seen).UTC(),
-		DistanceM: dist,
+	seen, err := parseSeen(f[0], f[2:])
+	if err != nil {
+		return NearbyCourier{}, err
+	}
+	return NearbyCourier{Position: seen.Position, LastSeen: seen.LastSeen, DistanceM: dist}, nil
+}
+
+// scriptRow reads a script row of n strings.
+func scriptRow(row any, n int) ([]string, error) {
+	f, ok := row.([]any)
+	if !ok || len(f) != n {
+		return nil, fmt.Errorf("unexpected row %v", row)
+	}
+	out := make([]string, n)
+	for i, v := range f {
+		if out[i], ok = v.(string); !ok {
+			return nil, fmt.Errorf("unexpected row %v", row)
+		}
+	}
+	return out, nil
+}
+
+// parseSeen reads a courier ID and its hash fields {lat, lng, seq, ts ms,
+// last_seen ms}, as the scripts return them.
+func parseSeen(courierID string, h []string) (Seen, error) {
+	id, err0 := uuid.Parse(courierID)
+	lat, err1 := strconv.ParseFloat(h[0], 64)
+	lng, err2 := strconv.ParseFloat(h[1], 64)
+	seq, err3 := strconv.ParseInt(h[2], 10, 64)
+	ts, err4 := strconv.ParseInt(h[3], 10, 64)
+	seen, err5 := strconv.ParseInt(h[4], 10, 64)
+	if err := errors.Join(err0, err1, err2, err3, err4, err5); err != nil {
+		return Seen{}, fmt.Errorf("corrupt row for %s: %w", courierID, err)
+	}
+	return Seen{
+		Position: Position{CourierID: id, Lat: lat, Lng: lng, Seq: seq, TS: time.UnixMilli(ts).UTC()},
+		LastSeen: time.UnixMilli(seen).UTC(),
 	}, nil
 }
 

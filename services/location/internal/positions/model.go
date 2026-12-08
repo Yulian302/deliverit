@@ -97,6 +97,22 @@ func (r Result) String() string {
 // count as live: SPEC §7.5's "lost" threshold. NearbyCouriers skips the rest.
 const LiveWindow = 90 * time.Second
 
+// Limits on Recent (ListCouriers, the ops map's snapshot).
+const (
+	// DefaultRecentWindow replaces a zero window; MaxRecentWindow caps it.
+	DefaultRecentWindow = 10 * time.Minute
+	MaxRecentWindow     = time.Hour
+	// MaxRecent is the most couriers one Recent returns: the simulator
+	// runs at most 1,000, so this only bites a runaway.
+	MaxRecent = 5000
+)
+
+// Seen is a courier's latest stored point and when it was received.
+type Seen struct {
+	Position Position
+	LastSeen time.Time
+}
+
 // Limits on a NearbyQuery.
 const (
 	// MaxRadiusM bounds a search: Dispatch steps 1 → 2 → 4 km, so 50 km is

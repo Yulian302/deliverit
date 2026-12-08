@@ -29,6 +29,12 @@ service LocationService {
   // courier_id; NOT_FOUND for a courier never seen; UNAVAILABLE when the
   // store is down.
   rpc GetPosition(GetPositionRequest) returns (GetPositionResponse);
+  // ListCouriers returns the latest position of every courier seen within
+  // the last seen_within_seconds, most recently seen first, at most 5000.
+  // Couriers seen longer ago are left out. For the ops map's snapshot.
+  // Errors: INVALID_ARGUMENT for seen_within_seconds outside 0..3600 (0
+  // means 600); UNAVAILABLE when the store is down.
+  rpc ListCouriers(ListCouriersRequest) returns (ListCouriersResponse);
 }
 
 // A courier's latest stored GPS point.
@@ -73,4 +79,16 @@ message GetPositionRequest {
 
 message GetPositionResponse {
   CourierPosition position = 1;
+}
+
+message ListCouriersRequest {
+  // How far back to look, 0..3600 seconds; 0 means 600 (10 minutes).
+  int32 seen_within_seconds = 1;
+}
+
+message ListCouriersResponse {
+  // Most recently seen first.
+  repeated CourierPosition couriers = 1;
+  // More couriers matched than were returned (the oldest were left out).
+  bool truncated = 2;
 }

@@ -118,3 +118,30 @@ func TestRPC_NearbyCouriersErrors(t *testing.T) {
 		t.Errorf("store timed out: %v; want Unavailable", err)
 	}
 }
+
+func TestRPC_ListCouriers(t *testing.T) {
+	ctx := context.Background()
+	other := point()
+	other.CourierID = uuid.MustParse("0193a1b1-0000-7000-8000-0000000000b2")
+	older := now.Add(-3 * time.Minute)
+	store := &fakeStore{recent: []positions.Seen{{Position: point(), LastSeen: now}, {Position: other, LastSeen: older}}, truncated: true}
+	res, err := newRPC(t, store).ListCouriers(ctx, &locationv1.ListCouriersRequest{SeenWithinSeconds: 120})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []*locationv1.CourierPosition{wantPosition(point(), now), wantPosition(other, older)}
+	if len(res.GetCouriers()) != 2 || !proto.Equal(res.GetCouriers()[0], want[0]) || !proto.Equal(res.GetCouriers()[1], want[1]) || !res.GetTruncated() {
+		t.Fatalf("ListCouriers = %v; want %v in that order, truncated", res, want)
+	}
+	if !store.recentSince.Equal(now.Add(-2 * time.Minute)) {
+		t.Errorf("store got since %v; want now - 120s", store.recentSince)
+	}
+	_, err = newRPC(t, &fakeStore{}).ListCouriers(ctx, &locationv1.ListCouriersRequest{SeenWithinSeconds: 4000})
+	if code(err) != connect.CodeInvalidArgument {
+		t.Errorf("4000s: %v; want InvalidArgument", err)
+	}
+	_, err = newRPC(t, &fakeStore{err: errors.New("redis down")}).ListCouriers(ctx, &locationv1.ListCouriersRequest{})
+	if code(err) != connect.CodeUnavailable {
+		t.Errorf("store down: %v; want Unavailable", err)
+	}
+}

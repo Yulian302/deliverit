@@ -107,7 +107,12 @@ func TestLocation_ServesLocationService(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	c := locationv1connect.NewLocationServiceClient(http.DefaultClient, "http://"+addr)
+	// Over HTTP/2 without TLS and with no HTTP/1 fallback, as its callers
+	// (the Gateway, later Dispatch) talk to it.
+	var protos http.Protocols
+	protos.SetUnencryptedHTTP2(true)
+	h2c := &http.Client{Transport: &http.Transport{Protocols: &protos}}
+	c := locationv1connect.NewLocationServiceClient(h2c, "http://"+addr)
 	_, err = c.GetPosition(ctx, &locationv1.GetPositionRequest{CourierId: uuid.NewString()})
 	var ce *connect.Error
 	if !errors.As(err, &ce) || ce.Code() != connect.CodeUnavailable || !strings.Contains(ce.Message(), "positions store") {
