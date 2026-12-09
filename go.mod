@@ -4,6 +4,10 @@ go 1.26.0
 
 toolchain go1.26.11
 
+// The Next.js app: its node_modules can hold stray .go files, which
+// ./... must not build, test or lint.
+ignore ./web
+
 require (
 	connectrpc.com/connect v1.21.1
 	connectrpc.com/otelconnect v0.12.0
