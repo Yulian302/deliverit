@@ -21,3 +21,5 @@ tools
 proto
 api
 **/*_test.go
+# The web app has its own image (web/Dockerfile) and a large node_modules.
+web

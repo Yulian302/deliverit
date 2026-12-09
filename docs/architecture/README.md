@@ -1,6 +1,6 @@
 # DeliverIt architecture
 
-How the system works today (slice 2, plus slice 3's Location service: courier GPS, live positions and liveness, and slice 4's ops feed), drawn at different levels. The design and its reasons are in [SPEC.md](../SPEC.md); these pages show what is **built**. Parts the spec plans but that don't exist yet (Dispatch, the Gateway's tracking socket, the web app) are left out or marked *planned*.
+How the system works today (slice 2, plus slice 3's Location service: courier GPS, live positions and liveness, and slice 4's ops feed and ops map), drawn at different levels. The design and its reasons are in [SPEC.md](../SPEC.md); these pages show what is **built**. Parts the spec plans but that don't exist yet (Dispatch, the Gateway's tracking socket, the web app's customer, restaurant and courier views) are left out or marked *planned*.
 
 | Page | What it shows |
 |---|---|
@@ -44,7 +44,8 @@ Everything `make up` starts ([docker-compose.yml](../../deploy/compose/docker-co
 flowchart LR
     client(["Client"])
     courierc(["Courier app"])
-    opsc(["Ops map"])
+    opsc(["Ops desk<br/>(browser)"])
+    web["<b>Web app</b> :3001<br/>Next.js: /login, /ops map<br/>proxies /v1/* to the Gateway"]
     gw["<b>Gateway</b> :8080<br/>public REST API, /ws/courier, /ws/ops<br/>JWT check, demo login"]
     order["<b>Order</b> :8081<br/>catalog, orders, idempotency, cancel<br/>outbox relay, payment worker, sweep"]
     pay["<b>Payment</b> :8082<br/>mock payment provider<br/>(chaos settings)"]
@@ -68,6 +69,8 @@ flowchart LR
     loc -- "Lua: store if newer seq,<br/>publish ≤ 1/s" --> redis
     loc --> ldb
     loc -- "relay produces couriers.events<br/>key = courier ID" --> kafka
+    opsc -- "pages, /v1/* (login)" --> web
+    web -- "/v1/* rewrite" --> gw
     opsc -- "WebSocket /ws/ops<br/>snapshot, then 1 update/s" --> gw
     gw -- "ListCouriers (snapshot)" --> loc
     redis -- "Pub/Sub pos.ops" --> gw
@@ -97,9 +100,10 @@ flowchart LR
     lki -- "completed" --> loc
     order -- "started" --> gw["gateway"]
     lki -- "completed" --> gw
+    gw -- "started" --> web["web"]
 ```
 
-The Gateway waits only for Order, Location and Redis to have *started*: it answers 503 while Order is down, and the ops map just goes without data while Location or Redis is, so none of them should hold it back. It needs `courier.gps` and `couriers.events` to exist, hence `location-kafka-init`. The jobs run the service's own image with another command (`order migrate`, `order kafka-init`, `payment migrate`, `location migrate`, `location kafka-init`), then exit. Kafka auto-creates no topics: they only ever come from `kafka-init`.
+The Gateway waits only for Order, Location and Redis to have *started*: it answers 503 while Order is down, and the ops map just goes without data while Location or Redis is, so none of them should hold it back. It needs `courier.gps` and `couriers.events` to exist, hence `location-kafka-init`. The jobs run the service's own image with another command (`order migrate`, `order kafka-init`, `payment migrate`, `location migrate`, `location kafka-init`), then exit. Kafka auto-creates no topics: they only ever come from `kafka-init`. The web app waits only for the Gateway to have started: its pages load without it and say so.
 
 Rules that hold everywhere (SPEC §6):
 
@@ -160,6 +164,7 @@ The modules today:
 | Order | `catalog` (restaurants, menus), `ordering` (orders, idempotency, transitions, cancel), `payment` (Payment client, worker, sweep: authorize and void) |
 | Payment | `payments` (authorize, capture, void, chaos) |
 | Location | `positions` (GPS ingest, the Redis store and fan-out, the `LocationService` RPC, including `ListCouriers` for the ops snapshot), `liveness` (the sweeper, `courier_liveness`, couriers.events) |
+| Web app (`web/`, not Go) | `lib/api` (typed calls, types generated from `api/openapi.yaml`), `lib/session` (the login in `localStorage`), `lib/ops` (`fleet`: merges `/ws/ops` frames, colours couriers by age; `feed`: the socket, reconnects with backoff, a 10s dead-feed watch), `app/login`, `app/ops` (the MapLibre map, OpenFreeMap tiles). Only the Gateway is called. |
 | Simulator (not a service) | `courier` (one fake courier: demo login, `/ws/courier`, a straight-line route that can bounce inside a box, reconnects, silences, events), `fleet` (runs up to 1,000 couriers with staggered starts and the `steady` / `courier-dropout` scenarios, and turns their events into OTel metrics). It uses only the public API; lint forbids imports from `services/`. |
 
 The outbox's Postgres half (`pgoutbox`) and its advisory lock (`pg.WithLock`) are in `platform/`: Order and Location use the same code, each with its own `outbox` table and lock key.

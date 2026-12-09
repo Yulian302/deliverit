@@ -17,7 +17,9 @@
 #   7. its log lines from both services are in Loki, linked by trace ID;
 #   8. a fake courier (simulator/cmd/fakecourier) streams GPS over the
 #      WebSocket: Location stores it (GetPosition, NearbyCouriers), fans it out
-#      on Redis Pub/Sub, drops a stale point, and announces courier.online.
+#      on Redis Pub/Sub, drops a stale point, and announces courier.online;
+#   9. the web app serves /login and /ops, and its /v1 proxy reaches the
+#      Gateway (the demo users come back through it).
 #
 # Needs curl, jq and Go. Exits non-zero, with the reason, on the first failure.
 set -euo pipefail
@@ -26,6 +28,7 @@ GATEWAY=${GATEWAY_URL:-http://localhost:8080}
 PAYMENT=${PAYMENT_URL:-http://localhost:8082}
 LOCATION=${LOCATION_URL:-http://localhost:8083}
 GRAFANA=${GRAFANA_URL:-http://localhost:3000}
+WEB=${WEB_URL:-http://localhost:3001}
 TEMPO="$GRAFANA/api/datasources/proxy/uid/tempo"
 LOKI="$GRAFANA/api/datasources/proxy/uid/loki"
 
@@ -301,5 +304,17 @@ courier_events() {
 # live, and the earlier run's record is the one found.
 retry 15 courier_events || fail "no courier.online record with key $courier_id in couriers.events within 15s"
 pass "couriers.events has courier.online for the courier"
+
+# ── 9 ──────────────────────────────────────────────────────────────────────
+step "9. Web app"
+for page in /login /ops; do
+  status=$(curl -sS -o /dev/null -w '%{http_code}' "$WEB$page")
+  [[ $status == 200 ]] || fail "GET $WEB$page → $status, want 200"
+done
+pass "GET /login and /ops → 200"
+users=$(curl -fsS "$WEB/v1/auth/demo-users") || fail "GET $WEB/v1/auth/demo-users failed"
+jq -e '.users | any(.name == "Ops desk" and .role == "ops")' <<<"$users" >/dev/null ||
+  fail "the web app's /v1 proxy didn't return the Ops desk user: $users"
+pass "/v1/auth/demo-users through the web app lists Ops desk (the proxy reaches the Gateway)"
 
 printf '\n\033[32mSmoke test passed.\033[0m Open the trace: %s/explore (Tempo, trace ID %s)\n' "$GRAFANA" "$trace_id"

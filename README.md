@@ -4,7 +4,7 @@
 
 DeliverIt is a food-delivery platform written in Go. Customers order from restaurants, restaurants prepare the food, and the system sends a nearby courier, with live tracking on a map. It's a learning and portfolio project about production-grade distributed systems: idempotency, a transactional outbox, event-driven services, geo-matching and observability. Understanding every part matters more than adding features.
 
-**Status:** slices 1 to 3 of 8 are done, and slice 4 is in progress. Customers can place an order (idempotently), and it gets paid asynchronously: the Order service publishes events through a transactional outbox to Kafka, and its payment worker calls a mock payment provider behind retries and a circuit breaker. A sweep reconciles payments whose outcome is unknown, and a cancelled order always has its payment voided. Couriers stream GPS over a WebSocket: the Location service keeps their live positions in Redis, answers "who is near this point?", fans positions out for live tracking, and announces when a courier goes online or offline. `make sim` drives up to 1,000 simulated couriers around Kyiv through the same public API, and the Gateway's `/ws/ops` socket streams them live for the ops map. One request can be followed as a single trace from the Gateway, through Kafka, to the Payment service. CI runs lint, tests, generated-code drift checks, a vulnerability scan and an end-to-end smoke test.
+**Status:** slices 1 to 3 of 8 are done, and slice 4 is in progress. Customers can place an order (idempotently), and it gets paid asynchronously: the Order service publishes events through a transactional outbox to Kafka, and its payment worker calls a mock payment provider behind retries and a circuit breaker. A sweep reconciles payments whose outcome is unknown, and a cancelled order always has its payment voided. Couriers stream GPS over a WebSocket: the Location service keeps their live positions in Redis, answers "who is near this point?", fans positions out for live tracking, and announces when a courier goes online or offline. `make sim` drives up to 1,000 simulated couriers around Kyiv through the same public API, and the Gateway's `/ws/ops` socket streams them to the Next.js ops map at http://localhost:3001, where each courier is coloured live, suspect or offline. One request can be followed as a single trace from the Gateway, through Kafka, to the Payment service. CI runs lint, tests, generated-code drift checks, a vulnerability scan and an end-to-end smoke test.
 
 ![One request traced from gateway to order to Postgres](docs/img/slice1-trace.png)
 
@@ -14,6 +14,7 @@ DeliverIt is a food-delivery platform written in Go. Customers order from restau
 - Go, at the version in [go.mod](go.mod) (to develop; not needed to run the stack)
 - `curl` and `jq` (used by `make smoke`)
 - Go, for `make smoke` and `make sim` too: they run the simulator's couriers with `go run`
+- Node 24 (see [web/.nvmrc](web/.nvmrc)), only to work on the web app outside Docker
 
 ## Quick start
 
@@ -26,7 +27,9 @@ make clean   # stop the stack and delete its data (fresh database next `make up`
 
 > **Upgrading an existing stack:** each service's database and role are created by [postgres-init.sql](deploy/compose/postgres-init.sql), which Postgres runs only when its volume is new. When a service is added (Payment, for example), run `make clean` once before `make up`.
 
-`make smoke` checks that a search returns the 10 seeded restaurants nearest first and that bad input gets a `400 application/problem+json` response. It places an order with 10 racing duplicate requests (one order, one event), waits for it to be paid, cancels it and checks that its payment was voided. A fake courier then streams GPS over the WebSocket, and the test checks that Location stored it, fanned it out, dropped a stale point and announced the courier online. It also checks that the requests show up in Tempo as whole traces (gateway → order → Kafka → payment) with their logs in Loki. It finishes by printing a trace ID so you can open it in Grafana.
+`make smoke` checks that a search returns the 10 seeded restaurants nearest first and that bad input gets a `400 application/problem+json` response. It places an order with 10 racing duplicate requests (one order, one event), waits for it to be paid, cancels it and checks that its payment was voided. A fake courier then streams GPS over the WebSocket, and the test checks that Location stored it, fanned it out, dropped a stale point and announced the courier online. It checks that the web app serves `/login` and `/ops` and that its `/v1` proxy reaches the Gateway. It also checks that the requests show up in Tempo as whole traces (gateway → order → Kafka → payment) with their logs in Loki. It finishes by printing a trace ID so you can open it in Grafana.
+
+See the ops map: run `make sim` in another terminal, open http://localhost:3001/login and pick **Ops desk**. Every simulated courier moves on a map of Kyiv, green while its GPS is fresh, amber after 30s of silence, grey after 90s.
 
 Try the API yourself:
 
@@ -49,6 +52,7 @@ curl -s -H "Authorization: Bearer $token" http://localhost:8080/v1/auth/me | jq
 
 | What | URL |
 |---|---|
+| Web app (`/login`, `/ops` map) | http://localhost:3001 |
 | Gateway (public API) | http://localhost:8080 |
 | Order (Connect, for debugging) | http://localhost:8081 |
 | Payment (Connect, for debugging) | http://localhost:8082 |
@@ -82,7 +86,7 @@ make sim args="-scenario courier-dropout"             # 20% lose signal for 2 mi
 
 Each simulated courier logs in through `POST /v1/auth/demo-login` as one of 1,000 generated demo couriers (`0193a1b1-0000-7000-8001-000000000001` to `…000000001000`), then streams GPS over `/ws/courier`, exactly like a phone. The simulator prints its totals every 10s (connected, silent, points sent, errors) and sends them to Grafana: open Explore, choose Prometheus and query `sim_points_sent_total`, `sim_couriers_connected` or `sim_errors_total`. `go run ./simulator/cmd/sim -h` lists every flag.
 
-To watch what the ops map will draw, open http://localhost:8080/livez in a browser, then run this in its developer console (it logs in as the ops desk and prints every frame of `/ws/ops`; the format is in [api/websocket.md](api/websocket.md)):
+To see the raw frames the ops map draws from, open http://localhost:8080/livez in a browser, then run this in its developer console (it logs in as the ops desk and prints every frame of `/ws/ops`; the format is in [api/websocket.md](api/websocket.md)):
 
 ```js
 const { token } = await (await fetch("/v1/auth/demo-login", { method: "POST", headers: { "Content-Type": "application/json" },
@@ -103,6 +107,17 @@ make run-gateway  # Gateway with services/gateway/.env
 make db-down      # stop and remove the local Postgres
 ```
 
+Work on the web app with its dev server (hot reload), against the Gateway from `make up`. `make web` first stops the `web` container (both need port 3001, the only browser origin the Gateway's WebSocket allows); `make up` brings it back:
+
+```bash
+npm --prefix web ci   # once, and after package-lock.json changes
+make web              # http://localhost:3001 (stops the web container first)
+make web-check        # lint, type-check and unit tests (Vitest)
+npm --prefix web run gen:api   # after changing api/openapi.yaml: regenerate the TypeScript types
+```
+
+The web app keeps the login token in `localStorage`, because the WebSocket needs it in JavaScript (the `bearer` subprotocol). That's fine for a demo without passwords; a real deployment would use short-lived tokens and a strict Content Security Policy.
+
 The first run creates each service's `.env` from its committed `.env.example`. `make migration name=<snake_case_name>` adds a new Order migration.
 
 ## Repository layout
@@ -113,8 +128,9 @@ The first run creates each service's `.env` from its committed `.env.example`. `
 | [platform/](platform/) | Shared building blocks: config, logging, telemetry, health, HTTP server, RPC, Postgres (with a single-holder advisory lock), Redis, Kafka, outbox relay and its Postgres store, consumer with inbox |
 | [proto/](proto/) | Protobuf contracts between services |
 | [gen/](gen/) | Code generated from `proto/` (committed; checked by `make gen-check`) |
-| [api/](api/) | OpenAPI description of the public HTTP API |
+| [api/](api/) | OpenAPI description of the public HTTP API (the web app's TypeScript types are generated from it) and the WebSocket protocol |
 | [deploy/](deploy/) | Docker Compose stack for local runs |
+| [web/](web/) | Next.js app (App Router, TypeScript): `/login` (pick a demo user) and `/ops` (MapLibre map of every courier, live over `/ws/ops`); talks only to the Gateway |
 | [simulator/](simulator/) | Clients that use only the public API (demo login + `/ws/courier`): the fake courier CLI (`cmd/fakecourier`, one courier) and the courier simulator (`cmd/sim`, `make sim`: up to 1,000 couriers, scenarios `steady` and `courier-dropout`) |
 | [scripts/](scripts/) | End-to-end smoke test |
 | [tools/](tools/) | Pinned dev tools (buf, protoc plugins, goose) in their own Go module |
@@ -129,7 +145,7 @@ The MVP is built in thin vertical slices. Each one runs end to end before the ne
 | 1 | Walking skeleton | ✅ Done |
 | 2 | Place order + payment: idempotency keys, outbox → Kafka, async payment, circuit breaker | ✅ Done |
 | 3 | Courier location: GPS ingest, Redis GEO, live fan-out, liveness | ✅ Done |
-| 4 | Simulator + ops map | 🚧 In progress: courier simulator and the ops socket done |
+| 4 | Simulator + ops map | 🚧 In progress: courier simulator, the ops socket and the ops map done |
 | 5 | Dispatch: offers with expiry, atomic accept, leader lease | Planned |
 | 6 | Web app: customer, restaurant and courier views | Planned |
 | 7 | Resilience + observability pass: timeouts, rate limiting, DLQ, dashboards, SLOs | Planned |
