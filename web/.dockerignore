@@ -1,0 +1,8 @@
+# Keep the build context small: the image installs its own dependencies.
+node_modules
+.next
+public/maplibre-gl-worker.mjs
+# Local config may hold secrets: never let it near an image.
+.env
+.env.*
+!.env.example

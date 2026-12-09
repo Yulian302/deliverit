@@ -5,6 +5,7 @@
 #   make down    stop (data kept)        make clean   stop and delete data
 #
 # Host ports:
+#   3001 web app (/login, /ops)
 #   8080 gateway (public API)   8081 order (Connect, for debugging)
 #   8082 payment (Connect, for debugging)    8083 location (Connect, for debugging)
 #   3000 Grafana                4317/4318 OTLP (run services locally against it)
@@ -271,8 +272,9 @@ services:
       # DEV ONLY — never use this key outside local development.
       JWT_SIGNING_KEY: stuTVhMiUuKy2nRrKElPx91CEugsSu7y1ruqOWqSFcU=
       KAFKA_BROKERS: kafka:9092
-      # The web app's origin, allowed to open WebSockets.
-      WS_ORIGIN_PATTERNS: localhost:3000
+      # The web app's origin, allowed to open WebSockets (web on :3001;
+      # Grafana has :3000).
+      WS_ORIGIN_PATTERNS: localhost:3001
       # Pub/Sub pos.ops, and Location's ListCouriers: the ops map's feed.
       REDIS_URL: redis://redis:6379/0
       LOCATION_URL: http://location:8083
@@ -289,6 +291,32 @@ services:
       redis: { condition: service_started }
       location: { condition: service_started }
       otel-lgtm: { condition: service_started }
+
+  # ── Web app ───────────────────────────────────────────────────────────────
+
+  # Next.js: /login and the /ops map. The browser calls /v1/* on this origin
+  # and Next forwards it to the Gateway; the WebSocket goes straight to the
+  # Gateway on localhost:8080. All three URLs are fixed at build time.
+  web:
+    build:
+      context: ../../web
+      args:
+        GATEWAY_URL: http://gateway:8080
+        NEXT_PUBLIC_WS_URL: ws://localhost:8080
+        NEXT_PUBLIC_GRAFANA_URL: http://localhost:3000
+    image: deliverit/web:dev
+    restart: unless-stopped
+    ports: ["3001:3001"]
+    healthcheck:
+      # node:alpine has busybox's wget.
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3001/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    depends_on:
+      # Started, not healthy: the pages load without it, and say so.
+      gateway: { condition: service_started }
 
 volumes:
   pgdata:

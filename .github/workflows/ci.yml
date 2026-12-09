@@ -94,6 +94,39 @@ jobs:
             tools/go.sum
       - run: make test
 
+  # The Next.js app: generated API types up to date, lint, types, unit
+  # tests, and a production build. (Its Docker image is built by `make up`
+  # in the e2e job.)
+  web:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - name: API types match api/openapi.yaml
+        run: |
+          npm run gen:api
+          git diff --exit-code src/lib/api/schema.d.ts || {
+            echo "::error::src/lib/api/schema.d.ts is out of date; run 'npm --prefix web run gen:api' and commit it"
+            exit 1
+          }
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+
   test-integration:
     needs: gate
     if: needs.gate.outputs.run == 'true'
