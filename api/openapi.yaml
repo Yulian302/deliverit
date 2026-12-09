@@ -59,6 +59,26 @@ paths:
             application/problem+json:
               schema: { $ref: "#/components/schemas/Problem" }
 
+  /v1/auth/demo-users:
+    get:
+      operationId: listDemoUsers
+      summary: The seeded demo users a login page can offer (public)
+      description: >-
+        Every user POST /v1/auth/demo-login accepts, except the 1,000 generated
+        simulator couriers, which can log in but aren't listed.
+      responses:
+        "200":
+          description: The demo users, in a fixed order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [users]
+                properties:
+                  users:
+                    type: array
+                    items: { $ref: "#/components/schemas/User" }
+
   /v1/auth/me:
     get:
       operationId: me
