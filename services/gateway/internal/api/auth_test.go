@@ -244,3 +244,44 @@ func TestMe(t *testing.T) {
 		}
 	}
 }
+
+func TestDemoUsers_ListsSeededUsersOnly(t *testing.T) {
+	rec := httptest.NewRecorder()
+	api.NewDemoUsersHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/auth/demo-users", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type = %q", ct)
+	}
+	var out struct {
+		Users []struct {
+			ID, Name, Role, RestaurantID string
+		}
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	want := auth.DemoUsers()
+	if len(out.Users) != len(want) || len(want) != 7 {
+		t.Fatalf("got %d users; want the 7 seeded ones", len(out.Users))
+	}
+	for i, u := range out.Users {
+		if u.ID != want[i].ID {
+			t.Errorf("users[%d] = %s; want %s", i, u.ID, want[i].ID)
+		}
+		if strings.HasPrefix(u.ID, "0193a1b1-0000-7000-8001-") {
+			t.Errorf("sim courier %s listed", u.ID)
+		}
+		switch u.ID {
+		case opsDesk:
+			if u.Role != "ops" || u.Name != "Ops desk" {
+				t.Errorf("ops desk = %+v", u)
+			}
+		case khreshchatykStaff:
+			if u.RestaurantID != khreshchatyk {
+				t.Errorf("restaurantId = %q", u.RestaurantID)
+			}
+		}
+	}
+}

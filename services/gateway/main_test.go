@@ -466,6 +466,15 @@ func TestGateway_MenuIsPublic(t *testing.T) {
 	}
 }
 
+func TestGateway_DemoUsersArePublic(t *testing.T) {
+	orderURL, _, _ := fakeOrderServer(t)
+	url, _, _ := startGateway(t, orderURL)
+	resp := get(t, url+"/v1/auth/demo-users", http.Header{})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d; want 200", resp.StatusCode)
+	}
+}
+
 // dialCourier opens /ws/courier on the running Gateway as userID.
 func dialCourier(t *testing.T, url, userID string) *websocket.Conn {
 	t.Helper()

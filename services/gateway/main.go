@@ -58,7 +58,7 @@ type settings struct {
 	// The producer connects lazily, so the Gateway starts with Kafka down.
 	KafkaBrokers []string `env:"KAFKA_BROKERS,required,notEmpty" envSeparator:","`
 	// WSOriginPatterns are the browser origins allowed to open WebSockets
-	// besides the Gateway's own host, e.g. "localhost:3000" for the web app.
+	// besides the Gateway's own host, e.g. "localhost:3001" for the web app.
 	WSOriginPatterns []string `env:"WS_ORIGIN_PATTERNS" envSeparator:","`
 	// RedisURL is for Pub/Sub only (pos.ops for the ops map); the Gateway
 	// never reads Location's keys.
@@ -231,6 +231,7 @@ func serve(ctx context.Context, cfg settings, log *slog.Logger) (err error) {
 	app := http.NewServeMux()
 	app.Handle("GET /v1/restaurants", telemetry.Route(api.NewRestaurantsHandler(order, log)))
 	app.Handle("POST /v1/auth/demo-login", telemetry.Route(api.NewDemoLoginHandler(issuer)))
+	app.Handle("GET /v1/auth/demo-users", telemetry.Route(api.NewDemoUsersHandler()))
 	app.Handle("GET /v1/auth/me", telemetry.Route(api.RequireRole()(api.NewMeHandler())))
 	app.Handle("GET /v1/restaurants/{id}/menu", telemetry.Route(api.NewMenuHandler(order, log)))
 	app.Handle("POST /v1/orders", telemetry.Route(api.RequireRole(identity.RoleCustomer)(api.NewPlaceOrderHandler(order, log))))
