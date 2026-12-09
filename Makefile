@@ -30,7 +30,7 @@ SQLC = docker run --rm -u $(shell id -u):$(shell id -g) -v $(CURDIR):/src -w /sr
 COMPOSE := docker compose -f deploy/compose/docker-compose.yml
 
 .PHONY: test test-int lint gen gen-check run-gateway run-order run-payment run-location migrate migration db-up db-down \
-	up down clean logs ps smoke sim
+	up down clean logs ps smoke sim web web-check
 
 ## up: build images and start the whole stack; returns once everything is healthy
 up:
@@ -60,6 +60,20 @@ smoke:
 ##      `make sim` or `make sim args="-couriers 500 -scenario courier-dropout"`
 sim:
 	go run ./simulator/cmd/sim $(args)
+
+## web: the web app's dev server on http://localhost:3001 (needs Node 24;
+##      `npm --prefix web ci` first). It talks to the Gateway on :8080, and
+##      stops `make up`'s web container first: both need port 3001, the only
+##      origin the Gateway's WebSocket allows. `make up` starts it again.
+web:
+	$(COMPOSE) stop web
+	npm --prefix web run dev
+
+## web-check: lint, type-check and unit-test the web app
+web-check:
+	npm --prefix web run lint
+	npm --prefix web run typecheck
+	npm --prefix web test
 
 ## gen: regenerate all generated code (commit the result)
 ##      protobuf contracts → gen/ (buf), SQL queries → */dbgen (sqlc, needs Docker)
